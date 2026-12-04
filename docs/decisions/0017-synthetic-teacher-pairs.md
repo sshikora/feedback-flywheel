@@ -1,6 +1,6 @@
 # 0017: Synthetic pairs: the teacher and the English text
 
-**Status:** Accepted, 2026-11-12. Source text is loaded. Updated 2026-11-19: the teacher step is built. Updated 2026-11-20: the teacher is called on DeepSeek's own API, not through OpenRouter, and both draws are translated.
+**Status:** Accepted, 2026-11-12. Source text is loaded. Updated 2026-11-19: the teacher step is built. Updated 2026-11-20: the teacher is called on DeepSeek's own API, not through OpenRouter, and both draws are translated. Updated 2026-12-03: the native speaker scored a sample, and the teacher passes.
 
 **Context.** The first trained model tied with its base, as expected from 1,781 corpus pairs (`0016`). The volume has to come from synthetic pairs, plan step 3, which needs two things: a teacher model whose terms allow training on its output, and English text we may use. `0011` left open whether answers written by Gemini may train.
 
@@ -81,7 +81,25 @@ Curation holds 10% of inputs out, as for any source, so 1,025 teacher pairs are 
 
 **A native speaker checks a sample before training.** `flywheel rate sample --round m3-t1` writes a blind sheet in the M2 format: 50 curated training pairs from each source, 6 human Tatoeba pairs that should score well, and 6 teacher answers placed under another sentence, which should score badly. The good checks come from Tatoeba, because translatewiki's short interface strings would stand out. The scored sheet comes back through `flywheel rate import`. The human pairs also give a rough blind comparison of the teacher with people.
 
-**Consequences.** The pairs are ready to train once the sample is scored. Every data card already shows the human and synthetic share.
+**The speaker's check, round m3-t1, 2026-12-03.** The same native speaker as round m2-a, `speaker-1`, scored all 112 rows. All 12 hidden checks passed: the human pairs scored 4.8 for adequacy, and every mismatched answer scored 1.
+
+| | Pairs | Adequacy | Fluency | Scored 4 or 5 |
+|---|---|---|---|---|
+| All teacher pairs | 100 | 4.73 [4.60, 4.84] | 4.74 [4.62, 4.84] | 94% |
+| Wikinews | 50 | 4.84 [4.72, 4.94] | 4.84 [4.72, 4.94] | 98% |
+| Tatoeba | 50 | 4.62 [4.40, 4.82] | 4.64 [4.44, 4.82] | 90% |
+
+Intervals are 95% bootstrap intervals over pairs. The teacher scores as well on this text as Gemini 3.8 Flash and Gemma 4 26B did on FLORES in round m2-a, 4.68 and 4.64 for adequacy. The text differs, so this is a rough comparison, not a ranking.
+
+The six answers below 4 are all short, and five are from Tatoeba. Short everyday English leans on idiom and tense more than news does. Examples:
+
+- "Tom began to feel hot under the collar" was translated word for word, as warmth in his heart. Adequacy 2.
+- "I will follow Tom" became a command, "Sunda nako si Tom". Adequacy 3.
+- "How long does it take to get from here to the station?" became a clause, not a question. Adequacy 3.
+
+None of these is a pattern curation could filter. At about one weak answer in seventeen, they stay in the training set.
+
+**Consequences.** The pairs are ready to train. Every data card already shows the human and synthetic share.
 
 Tatoeba's English has a house style: 26% of the draw names Tom or Mary, and 7% uses one contributor's recurring names, such as Yanni and Ziri. Names pass through translation, so this skews little, but the share is worth capping if Tatoeba grows.
 

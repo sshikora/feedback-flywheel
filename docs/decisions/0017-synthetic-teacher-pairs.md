@@ -1,6 +1,6 @@
 # 0017: Synthetic pairs: the teacher and the English text
 
-**Status:** Accepted, 2026-11-12. Source text is loaded. Updated 2026-11-19: the teacher step is built. Updated 2026-11-20: the teacher is called on DeepSeek's own API, not through OpenRouter, and both draws are translated. Updated 2026-12-03: the native speaker scored a sample, and the teacher passes.
+**Status:** Accepted, 2026-11-12. Source text is loaded. Updated 2026-11-19: the teacher step is built. Updated 2026-11-20: the teacher is called on DeepSeek's own API, not through OpenRouter, and both draws are translated. Updated 2026-12-03: the native speaker scored a sample, and the teacher passes. Updated 2026-12-05: the first model trained on the pairs beats its base by 8.5 chrF++.
 
 **Context.** The first trained model tied with its base, as expected from 1,781 corpus pairs (`0016`). The volume has to come from synthetic pairs, plan step 3, which needs two things: a teacher model whose terms allow training on its output, and English text we may use. `0011` left open whether answers written by Gemini may train.
 
@@ -99,7 +99,25 @@ The six answers below 4 are all short, and five are from Tatoeba. Short everyday
 
 None of these is a pattern curation could filter. At about one weak answer in seventeen, they stay in the training set.
 
-**Consequences.** The pairs are ready to train. Every data card already shows the human and synthetic share.
+**The first model trained on them, 2026-12-05.** `qwen3.5-9b-sft-teacher-1` is Qwen3.5 9B with LoRA SFT on snapshot `df528776a22a`: the 8,943 teacher pairs and the 1,781 human pairs from the first run. Every setting matches the first run, `qwen3.5-9b-sft-opus-1`, so the data is the only change. It was evaluated against its base as in `0016`, both on Modal, on all 1,012 FLORES devtest sentences. Neither model failed a sentence.
+
+| | Corpus pairs only (`0016`) | With teacher pairs | 95% range |
+|---|---|---|---|
+| chrF++, trained model | 46.10 | 54.28 | 53.65 to 54.92 |
+| chrF++, base model | 45.76 | 45.79 | 45.24 to 46.39 |
+| chrF++ gain | +0.35, a tie | +8.49 | +7.99 to +9.03 |
+| Judge win rate, 200 sentences in both orders | 50.2%, a tie | 85.8% | 81.0% to 90.2% |
+
+- **The teacher pairs did what the corpus pairs could not.** The first run's gain was within noise. This one's range starts near 8 points.
+- **The answers did not grow or shrink to win.** Trained answers average 156 characters, the base 154 and the references 157.
+- **The base's errors are the ones a speaker would notice.** It leaves English words half translated, such as "pagtambok sa eartquake", and changes meaning, such as people who "lived" in Rome for a funeral. The trained model writes "Ang linog miigo" and has them travel there.
+- **The model closes about half the gap to the teacher.** DeepSeek V4.1 Flash scored 60.2 in the M2 baseline, so a 9B model still has room. DPO and votes are the next steps.
+- **No leak explains it.** The source text skips FLORES's own articles, and curation drops any pair near a FLORES sentence.
+- **Costs:** teacher translation $0.50, training $4.00, Modal $0.13 for both models, and the judge at batch prices on 198k input and 13k output tokens.
+
+The gate in the run config is partly met. The chrF++ gain is beyond its range and the judge win rate is above 55%. The guard set and the human check are not built until M4, so the model stays a candidate.
+
+**Consequences.** The pairs train well. Every data card already shows the human and synthetic share.
 
 Tatoeba's English has a house style: 26% of the draw names Tom or Mary, and 7% uses one contributor's recurring names, such as Yanni and Ziri. Names pass through translation, so this skews little, but the share is worth capping if Tatoeba grows.
 

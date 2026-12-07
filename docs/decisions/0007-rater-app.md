@@ -1,6 +1,6 @@
 # 0007: Native-speaker rater app, with a spreadsheet first
 
-**Status:** Accepted, 2026-11-01
+**Status:** Accepted, 2026-11-01. Changed by `0018`: the app moves to M7, and the spreadsheet carries the human checks until then.
 
 **Context.** The plan said about 100 sentences would be scored by seth and one native speaker, but not how. It named a "human-rating import" and nothing else. That left four gaps:
 

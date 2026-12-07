@@ -14,6 +14,6 @@
 - **Excluding a model is a recorded setting.** `exclude_models` drops any text written only by the named models. When an agreement group includes an excluded model, the text comes from one that is not excluded. This is how the Gemini terms question in `0011` gets settled at M3, as a setting the manifest records.
 - **The data card is generated from the manifest,** so the two cannot disagree.
 
-**Not built yet.** Corrections, from the rater app, become SFT examples and DPO pairs at M4. Public parallel corpora join as synthetic-origin events when the first one is cleared.
+**Not built yet.** Corrections, from the rater app, become SFT examples and DPO pairs once the rater app is built, now at M7. Public parallel corpora join as synthetic-origin events when the first one is cleared.
 
 **Consequences.** Snapshots hold user text, so they live in `data/` and are never committed. Every build records the curation settings and the hash of the curated file it read. Changing a dataset setting produces a new snapshot and leaves the old one untouched.

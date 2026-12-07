@@ -10,7 +10,7 @@ One short file per decision, so a reader can see the reasoning as well as the ou
 | [0004](0004-first-language-pair.md) | English to Cebuano first | Accepted |
 | [0005](0005-serving-after-serverless-lora.md) | Scale-to-zero GPU for capped live serving | Accepted, pending M4 test; changed by 0008, 0009 and 0011 |
 | [0006](0006-leakage-threshold.md) | Near-duplicate threshold of 0.6 | Accepted |
-| [0007](0007-rater-app.md) | Native-speaker rater app, with a spreadsheet first | Accepted |
+| [0007](0007-rater-app.md) | Native-speaker rater app, with a spreadsheet first | Accepted; app moved to M7 by 0018 |
 | [0008](0008-continuous-loop.md) | Keep the loop running after launch | Accepted |
 | [0009](0009-real-user-text.md) | Keep real user text from raters and undisclosed providers | Accepted |
 | [0010](0010-evaluation-harness.md) | How the evaluation harness runs | Accepted |
@@ -21,3 +21,4 @@ One short file per decision, so a reader can see the reasoning as well as the ou
 | [0015](0015-public-parallel-text.md) | Public parallel text for the first training data | Accepted |
 | [0016](0016-offline-eval-on-modal.md) | Evaluate trained models on Modal; first result a tie | Accepted |
 | [0017](0017-synthetic-teacher-pairs.md) | Synthetic pairs: DeepSeek teaches, from Wikinews and Tatoeba text; the first model trained on them gains 8.5 chrF++ | Accepted |
+| [0018](0018-integration-before-rater-app.md) | Live integration and the automated loop before the rater app | Accepted |

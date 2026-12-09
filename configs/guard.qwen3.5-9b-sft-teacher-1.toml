@@ -1,0 +1,23 @@
+# The guard check for qwen3.5-9b-sft-teacher-1: the same pair as its eval, on the guard
+# set its run config named before training. The gate fails if chrF++ here drops beyond
+# the 95% interval. No judge runs on the guard set.
+
+name = "sft-teacher-1-vs-base-guard"
+purpose = "candidate"
+eval_set = "flores200-dev-en-ceb"
+resamples = 2000
+seed = "flywheel-v1"
+max_cost_usd = 2.0            # each Modal model is refused unless its worst case fits
+max_output_ratio = 5.0
+
+[[models]]
+id = "flywheel/qwen3.5-9b-sft-teacher-1"
+role = "base"                 # the model under test
+host = "modal"
+weights = "run:qwen3.5-9b-sft-teacher-1"
+
+[[models]]
+id = "modal/qwen3.5-9b"
+role = "compare"              # the model it must beat: its own base, before training
+host = "modal"
+weights = "hf:Qwen/Qwen3.5-9B"

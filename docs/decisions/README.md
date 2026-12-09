@@ -22,3 +22,4 @@ One short file per decision, so a reader can see the reasoning as well as the ou
 | [0016](0016-offline-eval-on-modal.md) | Evaluate trained models on Modal; first result a tie | Accepted |
 | [0017](0017-synthetic-teacher-pairs.md) | Synthetic pairs: DeepSeek teaches, from Wikinews and Tatoeba text; the first model trained on them gains 8.5 chrF++ | Accepted |
 | [0018](0018-integration-before-rater-app.md) | Live integration and the automated loop before the rater app | Accepted |
+| [0019](0019-promotion-gate.md) | How the promotion gate decides | Accepted |

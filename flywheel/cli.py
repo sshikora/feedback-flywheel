@@ -23,6 +23,7 @@ from flywheel.evals import judge as judging
 from flywheel.evals import translate as translating
 from flywheel.evals.config import EvalConfig, ModelSpec
 from flywheel.ingest import comparisons, flores, jsonl, opus, sources, teacher
+from flywheel.promote import gate
 from flywheel.registry.card import render_card as render_model_card
 from flywheel.registry.store import Registry
 from flywheel.schema import (
@@ -813,6 +814,122 @@ def write_report(
     typer.echo(f"wrote {run / 'report.html'}")
     if results["partial"]:
         typer.echo(f"partial: {results['sentences']} of {results['sentences_in_set']} sentences")
+
+
+GATE_FAILED = "gate failed"
+
+
+@app.command()
+def promote(
+    model_id: str,
+    eval_config: Annotated[
+        Path, typer.Option("--eval", help="The candidate's eval against the version to beat.")
+    ],
+    guard: Annotated[Path, typer.Option(help="The same pair on the run config's guard set.")],
+    position: Annotated[
+        Path | None, typer.Option(help="An eval of the app's compare models, for positioning.")
+    ] = None,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Run the gate a candidate's run config set before training. Makes no API calls.
+
+    A pass makes the candidate the challenger, a fail holds it as a candidate, and
+    both are written to the registry with their evidence. A gate that is still
+    waiting on a check records nothing.
+    """
+    registry = _registry(data_dir)
+    try:
+        try:
+            record = registry.get(model_id)
+        except KeyError:
+            raise typer.BadParameter(f"{model_id} is not registered") from None
+        if record.status != "candidate":
+            raise typer.BadParameter(f"{model_id} is {record.status}, not a candidate")
+        if any(c.reason.startswith(GATE_FAILED) for c in registry.history(model_id)):
+            raise typer.BadParameter(f"{model_id} already failed the gate; train a new version")
+        run_path = Path(record.run_config)
+        if config_hash(run_path) != record.run_config_hash:
+            raise typer.BadParameter(f"{run_path} has changed since {model_id} was trained")
+        gate_config = RunConfig.from_toml(run_path).gate
+        against = gate.weights_to_beat(record, registry.live())
+
+        main = EvalConfig.from_toml(eval_config)
+        guarded = EvalConfig.from_toml(guard)
+        if guarded.eval_set != gate_config.guard_set:
+            raise typer.BadParameter(
+                f"{guard} runs on {guarded.eval_set}; the guard set is {gate_config.guard_set}"
+            )
+        if main.eval_set == gate_config.guard_set:
+            raise typer.BadParameter("the eval set and the guard set must differ")
+        try:
+            tested, beaten = gate.pair_in(main, record, against)
+            if gate.pair_in(guarded, record, against) != (tested, beaten):
+                raise gate.GateError(f"{eval_config} and {guard} name the models differently")
+            main_inputs = _load_inputs(main, data_dir)
+            guard_inputs = _load_inputs(guarded, data_dir)
+            main_report = report.build_report(main_inputs)
+            guard_report = report.build_report(guard_inputs) if guard_inputs.translations else None
+        except (gate.GateError, ValueError) as err:
+            raise typer.BadParameter(str(err)) from None
+        for name, built in (("eval", main_report), ("guard", guard_report)):
+            if built is not None and built["partial"]:
+                raise typer.BadParameter(f"the {name} run covers only part of its set")
+
+        checks = [
+            gate.chrf_check(main_report),
+            gate.judge_check(main_report, gate_config),
+            gate.guard_check(gate_config.guard_set, guard_report),
+            gate.human_check(
+                main_inputs.ratings,
+                tested,
+                beaten,
+                main.rating,
+                main.resamples,
+                main.seed,
+                gate_config.human_check,
+            ),
+        ]
+        outcome = gate.decide(checks)
+        result: dict[str, Any] = {
+            "model": model_id,
+            "against": against,
+            "outcome": outcome,
+            "run_config": record.run_config,
+            "run_config_hash": record.run_config_hash,
+            "eval": main.name,
+            "guard": guarded.name,
+            "checks": [check.as_json() for check in checks],
+            "positioning": None,
+        }
+        if position is not None:
+            production = EvalConfig.from_toml(position)
+            try:
+                result["positioning"] = gate.positioning(
+                    main_inputs, tested, _load_inputs(production, data_dir)
+                )
+            except gate.GateError as err:
+                raise typer.BadParameter(str(err)) from None
+
+        directory = data_dir / "gates"
+        write_json(directory / f"{model_id}.json", result)
+        (directory / f"{model_id}.md").write_text(gate.render(result), encoding="utf-8")
+        evidence = {key: result[key] for key in ("against", "eval", "guard", "checks")}
+        if outcome == "pass":
+            registry.transition(model_id, "challenger", f"gate passed against {against}", evidence)
+        elif outcome == "fail":
+            failed = ", ".join(c.name for c in checks if c.outcome == "fail")
+            registry.hold(model_id, f"{GATE_FAILED}: {failed}", evidence)
+    finally:
+        registry.close()
+
+    for check in checks:
+        typer.echo(f"{check.name}: {check.outcome}")
+    message = {
+        "pass": f"{model_id} passed and is now the challenger",
+        "fail": f"{model_id} failed the gate and stays a candidate",
+        "waiting": f"{model_id} is waiting on a check; nothing recorded",
+    }[outcome]
+    typer.echo(f"{message}. Report: {directory / f'{model_id}.md'}")
 
 
 @app.command()

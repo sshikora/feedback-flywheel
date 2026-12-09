@@ -17,7 +17,7 @@ from flywheel.cli import app
 from flywheel.evals import hosted, judge, metrics, modal_host, rating, report, translate
 from flywheel.evals.config import EvalConfig, ModelSpec
 from flywheel.ingest import teacher as teaching
-from flywheel.schema import HumanRating, JudgeVerdict, SourceText, TranslationRecord
+from flywheel.schema import EvalSegment, HumanRating, JudgeVerdict, SourceText, TranslationRecord
 from flywheel.storage import read_jsonl, write_jsonl
 from tests.factories import make_reference, make_segment
 
@@ -896,6 +896,53 @@ class TestCommands:
         cli("report", *self.common(workspace))
         built = json.loads((workspace.data / "runs" / "test-run" / "report.json").read_text())
         assert built["human"]["raters"] == ["rater-1"]
+
+    def test_two_runs_on_the_same_sentences_share_one_sheet(self, workspace):
+        cli("eval", "translate", "--yes", *self.common(workspace))
+        candidate = workspace.tmp / "candidate.toml"
+        candidate.write_text(
+            'name = "cand-run"\npurpose = "candidate"\neval_set = "test-set"\n'
+            "resamples = 100\n"
+            '[[models]]\nid = "flywheel/cand"\nrole = "base"\nhost = "modal"\n'
+            'weights = "run:cand"\n'
+            '[[models]]\nid = "modal/base"\nrole = "compare"\nhost = "modal"\n'
+            'weights = "hf:Org/Base"\n'
+            "[judge]\nsentences = 5\n[rating]\nsentences = 4\nchecks = 1\n",
+            encoding="utf-8",
+        )
+        segments = read_jsonl(workspace.data / "eval" / "test-set.jsonl", EvalSegment)
+        write_jsonl(
+            workspace.data / "runs" / "cand-run" / "translations.jsonl",
+            [
+                TranslationRecord(segment_id=s.id, model_id=model, output=f"{model} {s.id}")
+                for model in ("flywheel/cand", "modal/base")
+                for s in segments
+            ],
+        )
+        both = ("--config", workspace.config, "--config", candidate)
+        output = cli("rate", "export", "--round", "m2-b", *both, "--data-dir", workspace.data)
+        assert "wrote 18 rows" in output
+        key = json.loads((workspace.data / "ratings" / "m2-b" / "key.json").read_text())
+        assert {entry["model_id"] for entry in key.values()} >= {TEACHER, BASE, "flywheel/cand"}
+
+        other = workspace.tmp / "other.toml"
+        other.write_text(candidate.read_text().replace("sentences = 4", "sentences = 5"))
+        result = runner.invoke(
+            app,
+            [
+                "rate",
+                "export",
+                "--round",
+                "x",
+                "--config",
+                str(workspace.config),
+                "--config",
+                str(other),
+                "--data-dir",
+                str(workspace.data),
+            ],
+        )
+        assert "rates different sentences" in result.output
 
 
 # --- self-hosted models on Modal ---

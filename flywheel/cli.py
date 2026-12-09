@@ -715,22 +715,47 @@ def eval_judge(
 @rate_app.command("export")
 def rate_export(
     round_name: Annotated[str, typer.Option("--round", help="For example m2-a.")],
-    config: Config = Path("configs/eval.baseline.toml"),
+    config: Annotated[
+        list[Path] | None,
+        typer.Option(help="An eval TOML file. Repeat it to put several runs on one sheet."),
+    ] = None,
     models: Annotated[
         str | None, typer.Option(help="Comma-separated model ids. Defaults to all of them.")
     ] = None,
     data_dir: DataDir = Path("data"),
 ) -> None:
-    """Write a blind sheet for raters, and a key that stays with you."""
-    settings = EvalConfig.from_toml(config)
-    inputs = _load_inputs(settings, data_dir)
-    chosen = models.split(",") if models else [model.id for model in settings.models]
-    unknown = set(chosen) - {model.id for model in settings.models}
+    """Write a blind sheet for raters, and a key that stays with you.
+
+    Several runs can share one sheet when they rate the same sentences, such as a
+    baseline round and a candidate's human check sent to the speaker together.
+    """
+    runs = [EvalConfig.from_toml(path) for path in config or [Path("configs/eval.baseline.toml")]]
+    settings = runs[0]
+    for other in runs[1:]:
+        if (other.eval_set, other.seed, other.rating) != (
+            settings.eval_set,
+            settings.seed,
+            settings.rating,
+        ):
+            raise typer.BadParameter(f"{other.name} rates different sentences from {settings.name}")
+    owner: dict[str, list[str]] = {}
+    for run in runs:
+        for model in run.models:
+            owner.setdefault(model.id, []).append(run.name)
+    chosen = models.split(",") if models else list(owner)
+    unknown = set(chosen) - set(owner)
     if unknown:
-        raise typer.BadParameter(f"not in this run: {sorted(unknown)}")
+        raise typer.BadParameter(f"not in these runs: {sorted(unknown)}")
+    shared = sorted(model for model in chosen if len(owner[model]) > 1)
+    if shared:
+        raise typer.BadParameter(f"in more than one run, so its answers are ambiguous: {shared}")
+    segments = _load_segments(settings, data_dir)
+    outputs: dict[tuple[str, str], str] = {}
+    for run in runs:
+        outputs |= report.stored_outputs(_load_inputs(run, data_dir))
     rows = rating.build_rows(
-        inputs.segments,
-        report.stored_outputs(inputs),
+        segments,
+        outputs,
         chosen,
         settings.seed,
         round_name,

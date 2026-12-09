@@ -21,7 +21,7 @@ An open 9B model, fine-tuned for about $5, closes more than half the gap to the 
 | Qwen3.5 9B, trained on human pairs only | 46.10 [45.46, 46.77] | 50%, a tie |
 | Qwen3.5 9B, untrained | 45.79 [45.24, 46.39] | |
 
-The trained model is a candidate. It has passed the gate's chrF++ and judge checks. It goes live in the app once it also passes the guard set and a blind human check ([0019](docs/decisions/0019-promotion-gate.md)).
+The trained model is a candidate. It has passed the gate's chrF++, judge and guard set checks. It goes live in the app once it also passes a blind human check ([0019](docs/decisions/0019-promotion-gate.md)).
 
 ### How it got there
 
@@ -46,7 +46,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Datasets: SFT and DPO builders, hashed snapshots, data cards | Done |
 | Registry: run configs, status history, model cards | Done |
 | Training on Together, evaluation on Modal | Done, two models trained |
-| Promotion gate | Built, first candidate waiting on its guard set and human checks, see [0019](docs/decisions/0019-promotion-gate.md) |
+| Promotion gate | Built, first candidate waiting on its human check, see [0019](docs/decisions/0019-promotion-gate.md) |
 | Serving host and cold-start test | Next (M4) |
 | Live in the translation app | Planned (M5) |
 | Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |
@@ -81,7 +81,7 @@ uv run flywheel eval judge
 uv run flywheel report                        # free, and can be rerun at any time
 ```
 
-The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. `flywheel rate sample` makes the same kind of sheet from training pairs, to check a teacher before training. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
+The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. Repeating `--config` puts several runs on one sheet when they rate the same sentences. `flywheel rate sample` makes the same kind of sheet from training pairs, to check a teacher before training. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
 
 ### Train a model
 

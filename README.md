@@ -81,7 +81,7 @@ uv run flywheel eval judge
 uv run flywheel report                        # free, and can be rerun at any time
 ```
 
-The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. `flywheel rate sample` makes the same kind of sheet from training pairs, to check a teacher before training. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
+The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. Repeating `--config` puts several runs on one sheet when they rate the same sentences. `flywheel rate sample` makes the same kind of sheet from training pairs, to check a teacher before training. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
 
 ### Train a model
 

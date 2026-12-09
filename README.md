@@ -8,35 +8,47 @@ feedback events -> curation -> datasets -> fine-tune -> evaluate -> promote -> s
 
 Translation is the first worked example, using English to Cebuano. [translate.moretosay.org](https://translate.moretosay.org) is the reference deployment: its compare-and-vote feature produces real human preference labels.
 
-## Status
+## Result
 
-The baseline is measured, and nothing is trained yet. Six models translated all 1,012 English sentences of the FLORES-200 devtest set into Cebuano:
+An open 9B model, fine-tuned for about $5, closes more than half the gap to the models the app already runs. Scores are on all 1,012 English sentences of the FLORES-200 devtest set, translated into Cebuano:
 
-| Model | chrF++, 95% CI | Failed |
+| Model | chrF++, 95% CI | Judge prefers it over the untrained model |
 |---|---|---|
-| Gemini 3.8 Flash | 61.70 [61.08, 62.33] | 1 |
-| DeepSeek V4.1 Flash | 60.24 [59.59, 60.87] | 0 |
-| Gemma 4 31B | 59.72 [59.07, 60.36] | 0 |
-| Gemma 4 26B A4B | 59.54 [58.90, 60.20] | 0 |
-| Qwen3.5 9B | 45.74 [45.18, 46.36] | 0 |
-| Llama 3.1 8B | 37.15 [36.49, 37.84] | 18 |
+| Gemini 3.8 Flash, in the app | 61.70 [61.08, 62.33] | |
+| DeepSeek V4.1 Flash, in the app and the teacher | 60.24 [59.59, 60.87] | |
+| Gemma 4 31B, in the app | 59.72 [59.07, 60.36] | |
+| **Qwen3.5 9B, trained on teacher and human pairs** | **54.28 [53.65, 54.92]** | **86% [81%, 90%]** |
+| Qwen3.5 9B, trained on human pairs only | 46.10 [45.46, 46.77] | 50%, a tie |
+| Qwen3.5 9B, untrained | 45.79 [45.24, 46.39] | |
 
-The first three make up the translation app's free compare set. The other three are candidates to fine-tune, and the goal is to close the gap. A blind judge comparing each candidate with the app's models finds the same gaps. Qwen3.5 9B and Llama 3.1 8B lose nearly every comparison, while Gemma 4 26B A4B is close to even with all but Gemini. A native speaker is scoring a blind sample now, and those scores settle the base model.
+The trained model is a candidate. It goes live in the app once it passes the full promotion gate, which adds a guard set and a blind human check.
+
+### How it got there
+
+- **The goal.** The translation app runs third-party models. The flywheel trains a smaller model the app owns, and improves it from the app's own user votes.
+- **The cold start.** Votes are few so far, and none may train until the app's privacy page names the training provider. So DeepSeek V4.1 Flash translated 10,000 public English sentences from Wikinews and Tatoeba. Its terms allow training on its output. Gemini's and Claude's terms do not, so their answers never become training targets ([0017](docs/decisions/0017-synthetic-teacher-pairs.md)).
+- **Quality checked by people.** A native Cebuano speaker scored a blind sample of the teacher's pairs at 4.73 of 5, with every hidden check passed. Automatic filters drop the roughly one answer in a thousand that slips into Chinese, stays in English or is cut short.
+- **The test set stays clean.** The English text skips the Wikinews articles FLORES was built from, and curation drops any training pair close to a FLORES sentence.
+- **Costs are capped.** Every paid step shows its price and refuses to pass a limit. This model cost $0.50 for translations, $4.00 for training and $0.13 of GPU time to evaluate, plus the judge's batch API calls.
+- **No user data in the repo.** Votes, ratings and rater ids stay out of it, and personal data is scrubbed at ingest.
+
+The baseline behind this, with the native speaker's scores, is in [docs/writeups/m2-baseline.md](docs/writeups/m2-baseline.md).
+
+## Status
 
 | Stage | State |
 |---|---|
 | Event schema, JSON Schema export | Done |
-| Ingest: JSONL, comparisons export, FLORES-200, human-translated OPUS corpora | Done |
+| Ingest: JSONL, comparisons export, FLORES-200, human-translated OPUS corpora, teacher translations | Done |
 | Curation: PII and secret scrubbing, dedupe, quality scoring, leakage protection | Done |
 | Evaluation harness: chrF++, blind judge, human ratings, HTML report | Done |
-| Baseline: machine scores | Done |
-| Baseline: first native-speaker round | In progress |
-| Base model checks: export, license, GPU fit | Done, see [0011](docs/decisions/0011-base-model-checks.md) |
+| Baseline, with a native-speaker round | Done, see [0011](docs/decisions/0011-base-model-checks.md) |
 | Datasets: SFT and DPO builders, hashed snapshots, data cards | Done |
 | Registry: run configs, status history, model cards | Done |
-| Training on Together: upload, price, start, status, download | Built, not yet run |
-| Promotion gates | Planned |
-| Live integration | Planned |
+| Training on Together, evaluation on Modal | Done, two models trained |
+| Promotion gate and serving host | Next (M4) |
+| Live in the translation app | Planned (M5) |
+| Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |
 
 The full design is in [PLAN.md](PLAN.md), and the reasoning behind major choices is in [docs/decisions](docs/decisions).
 
@@ -50,6 +62,7 @@ uv run flywheel ingest flores --src en --tgt ceb --split devtest
 uv run flywheel ingest flores --src en --tgt ceb --split dev
 uv run flywheel ingest opus tatoeba    # and translatewiki, bible-uedin
 uv run flywheel ingest source wikinews # English for a teacher to translate; and tatoeba
+uv run flywheel ingest teacher wikinews  # DeepSeek translates it; needs DEEPSEEK_API_KEY and --yes
 uv run flywheel ingest comparisons tests/fixtures/comparisons_scan.json --training-from 2026-10-27
 uv run flywheel curate
 uv run flywheel build sft    # and `build dpo`
@@ -67,7 +80,7 @@ uv run flywheel eval judge
 uv run flywheel report                        # free, and can be rerun at any time
 ```
 
-The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
+The report is written to `data/runs/`. For human scoring, `flywheel rate export --round m2-a` writes a blind sheet and a separate key, and `flywheel rate import` loads the scores. `flywheel rate sample` makes the same kind of sheet from training pairs, to check a teacher before training. Raters follow [docs/rating-guide.md](docs/rating-guide.md).
 
 ### Train a model
 

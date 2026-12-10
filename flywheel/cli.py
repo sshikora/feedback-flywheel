@@ -1005,6 +1005,9 @@ def serve_test(
     ] = None,
     warm: Annotated[int, typer.Option(min=0, help="Warm answers after each first one.")] = 10,
     max_cost_usd: Annotated[float, typer.Option(min=0, help="Stop before passing this.")] = 2.0,
+    start_limit: Annotated[
+        float, typer.Option(min=30, help="Seconds a start may take before it counts as failed.")
+    ] = 600.0,
     yes: Confirm = False,
     data_dir: DataDir = Path("data"),
 ) -> None:
@@ -1016,7 +1019,7 @@ def serve_test(
         raise typer.BadParameter("variant must be plain or snapshot")
     setup_starts = setup if setup is not None else (3 if variant == "snapshot" else 0)
     rate = modal_app.usd_per_second()
-    worst = coldstart.worst_start_usd(modal_app.START_TIMEOUT_SECONDS, warm + 1, rate)
+    worst = coldstart.worst_start_usd(start_limit, warm + 1, rate)
     total = setup_starts + starts
     typer.echo(
         f"{total} cold starts of {modal_app.WEIGHTS_KEY} ({variant}), {warm + 1} answers each, "
@@ -1043,9 +1046,7 @@ def serve_test(
     failure: str | None = None
     try:
         with httpx.Client() as client:
-            probe = coldstart.Probe(
-                client, str(url), key, modal_app.SERVED_NAME, modal_app.START_TIMEOUT_SECONDS
-            )
+            probe = coldstart.Probe(client, str(url), key, modal_app.SERVED_NAME, start_limit)
             for index in range(total):
                 spent = sum(start.up_s for start in measured) * rate
                 if spent + worst > max_cost_usd:

@@ -47,7 +47,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Registry: run configs, status history, model cards | Done |
 | Training on Together, evaluation on Modal | Done, two models trained |
 | Promotion gate | Built, first candidate waiting on its human check, see [0019](docs/decisions/0019-promotion-gate.md) |
-| Serving host and cold-start test | Tested: Modal with GPU snapshots wakes in about 17 s; how the app handles a cold first answer is open, see [0020](docs/decisions/0020-cold-start-test.md) |
+| Serving host and cold-start test | Tested: Modal with GPU snapshots; a cold answer takes about 30 to 40 s, so the app will show the model's card when it arrives, see [0020](docs/decisions/0020-cold-start-test.md) |
 | Live in the translation app | Planned (M5) |
 | Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |
 

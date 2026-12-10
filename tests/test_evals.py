@@ -1009,7 +1009,7 @@ class TestSelfHosted:
         records = hosted.collect_from_modal("fc-1", spec, make_segments(2))
         assert records[0].output == "Maayong buntag."
         assert records[1].error == "empty answer"
-        assert records[0].cost_usd == pytest.approx(50 * modal_host.GPU_USD_PER_SECOND)
+        assert records[0].cost_usd == pytest.approx(50 * modal_host.USD_PER_SECOND)
 
     @pytest.mark.parametrize(
         ("error", "kind"),

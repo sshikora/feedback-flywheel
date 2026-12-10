@@ -20,8 +20,13 @@ from typing import NamedTuple
 import modal
 
 GPU = "L4"
-GPU_USD_PER_SECOND = 0.000222  # Modal's L4 rate on 2026-11-05, about $0.80 an hour
-TIMEOUT_SECONDS = 1800  # a run stops here, which caps one model at about $0.40 of GPU time
+L4_USD_PER_HOUR = 0.74  # from `modal billing rates` on 2026-12-10
+# The GPU function times only its own work, but Modal also bills the container's
+# start, its CPU and its memory. On the first two runs the bill was 1.31 and 1.21
+# times the timed GPU cost, so the timed seconds are charged at a higher rate.
+BILLED_OVER_TIMED = 1.45
+USD_PER_SECOND = L4_USD_PER_HOUR / 3600 * BILLED_OVER_TIMED
+TIMEOUT_SECONDS = 1800  # a run stops here, which caps one model at about $0.54
 FETCH_TIMEOUT_SECONDS = 3600
 MAX_MODEL_LEN = 8192
 # The weights take 16.7 GB of the L4's 22 GB. CUDA graphs ran out of memory while

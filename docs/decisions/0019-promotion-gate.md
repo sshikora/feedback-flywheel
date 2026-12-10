@@ -40,4 +40,4 @@ Positioning, on the same devtest sentences:
 
 **Alternatives considered.** Requiring the low end of the judge win rate's interval to clear the threshold would be stricter, but the run configs state the threshold as a rate, so the point estimate is applied as written. Recording a waiting gate as a hold would fill the history with decisions that were never made.
 
-**Consequences.** The guard set run cost $0.13 on Modal, with no failed answers. The gain there matches the one on devtest, so the result does not depend on which FLORES sentences were held back. The human round for teacher-1 is 200 rows on the same sheet as round m2-b, which has 510 rows in all. Once it is back, the same command decides, and a pass unblocks M5.
+**Consequences.** The guard set run cost $0.15 on Modal, as billed, with no failed answers. The gain there matches the one on devtest, so the result does not depend on which FLORES sentences were held back. The human round for teacher-1 is 200 rows on the same sheet as round m2-b, which has 510 rows in all. Once it is back, the same command decides, and a pass unblocks M5.

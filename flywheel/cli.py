@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import statistics
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import anthropic
+import httpx
 import typer
 
 from flywheel.curate.config import CurationConfig
@@ -57,6 +59,8 @@ registry_app = typer.Typer(no_args_is_help=True, help="Trained models, their sta
 app.add_typer(registry_app, name="registry")
 train_app = typer.Typer(no_args_is_help=True, help="Fine-tune through Together AI.")
 app.add_typer(train_app, name="train")
+serve_app = typer.Typer(no_args_is_help=True, help="Serve a trained model on Modal.")
+app.add_typer(serve_app, name="serve")
 
 DataDir = Annotated[Path, typer.Option(help="Where pipeline data lives. Never committed.")]
 Config = Annotated[Path, typer.Option(help="An eval TOML file.")]
@@ -561,7 +565,7 @@ def eval_translate(
     )
     self_hosted = {m.id: m for m in settings.models if m.host == "modal"}
     if any(model in self_hosted for model, _ in work):
-        typer.echo(f"each Modal model costs at most ${hosted.worst_case_usd():.2f} of GPU time")
+        typer.echo(f"each Modal model costs at most ${hosted.worst_case_usd():.2f}")
     if not yes:
         typer.echo("Nothing was sent. Pass --yes to run this.")
         return
@@ -955,6 +959,137 @@ def promote(
         "waiting": f"{model_id} is waiting on a check; nothing recorded",
     }[outcome]
     typer.echo(f"{message}. Report: {directory / f'{model_id}.md'}")
+
+
+SERVE_KEY = Path(".cache/serve-key")
+
+
+def _serve_key() -> str:
+    """The endpoint's key, kept out of the repo. Made once, and stored as a Modal secret."""
+    if SERVE_KEY.exists():
+        return SERVE_KEY.read_text().strip()
+    import secrets
+    import subprocess
+
+    key = secrets.token_urlsafe(32)
+    SERVE_KEY.parent.mkdir(parents=True, exist_ok=True)
+    SERVE_KEY.touch(mode=0o600)
+    SERVE_KEY.write_text(key)
+    subprocess.run(
+        ["modal", "secret", "create", "flywheel-serve", f"VLLM_API_KEY={key}", "--force"],
+        check=True,
+        capture_output=True,
+    )
+    return key
+
+
+def _running_containers(app_id: str) -> int:
+    import subprocess
+
+    listed = subprocess.run(
+        ["modal", "container", "list", "--app-id", app_id, "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return len(json.loads(listed.stdout or "[]"))
+
+
+@serve_app.command("test")
+def serve_test(
+    variant: Annotated[str, typer.Argument(help="plain or snapshot.")],
+    starts: Annotated[int, typer.Option(min=1, help="Cold starts to measure.")] = 10,
+    setup: Annotated[
+        int | None,
+        typer.Option(help="Starts left out first, while a snapshot is made. 3 for snapshot."),
+    ] = None,
+    warm: Annotated[int, typer.Option(min=0, help="Warm answers after each first one.")] = 10,
+    max_cost_usd: Annotated[float, typer.Option(min=0, help="Stop before passing this.")] = 2.0,
+    yes: Confirm = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Measure cold starts of the serving endpoint, as the app would see them."""
+    from flywheel.serve import coldstart, modal_app
+
+    classes = {"plain": "Plain", "snapshot": "Snapshot"}
+    if variant not in classes:
+        raise typer.BadParameter("variant must be plain or snapshot")
+    setup_starts = setup if setup is not None else (3 if variant == "snapshot" else 0)
+    rate = modal_app.usd_per_second()
+    worst = coldstart.worst_start_usd(modal_app.START_TIMEOUT_SECONDS, warm + 1, rate)
+    total = setup_starts + starts
+    typer.echo(
+        f"{total} cold starts of {modal_app.WEIGHTS_KEY} ({variant}), {warm + 1} answers each, "
+        f"at ${rate * 3600:.2f} an hour. Each start costs at most ${worst:.2f}, "
+        f"and the test stops before passing ${max_cost_usd:.2f}."
+    )
+    if not yes:
+        typer.echo("Nothing was started. Pass --yes to run this.")
+        return
+
+    segments = _load_segments(EvalConfig.from_toml(Path("configs/eval.baseline.toml")), data_dir)
+    prompts = [
+        translating.build_prompt(segment)
+        for segment in judging.choose_segments(segments, warm + 1, "coldstart")
+    ]
+    key = _serve_key()
+    import modal
+
+    modal_app.app.deploy()
+    app_id = str(modal_app.app.app_id)
+    url = modal.Cls.from_name("flywheel-serve", classes[variant])().serve.get_web_url()
+    results_path = data_dir / "serve" / f"coldstart-{variant}.json"
+    measured: list[coldstart.Start] = []
+    failure: str | None = None
+    try:
+        with httpx.Client() as client:
+            probe = coldstart.Probe(
+                client, str(url), key, modal_app.SERVED_NAME, modal_app.START_TIMEOUT_SECONDS
+            )
+            for index in range(total):
+                spent = sum(start.up_s for start in measured) * rate
+                if spent + worst > max_cost_usd:
+                    failure = f"stopped before start {index + 1}: ${spent:.2f} spent"
+                    break
+                coldstart.wait_until_cold(lambda: _running_containers(app_id), 300)
+                try:
+                    measured.append(probe.start(prompts))
+                except (coldstart.StartFailed, httpx.HTTPError) as err:
+                    failure = f"start {index + 1} failed: {err}"
+                    break
+                last = measured[-1]
+                typer.echo(
+                    f"start {index + 1}: ready {last.ready_s:.1f}s, first answer "
+                    f"{last.first_s:.1f}s, warm median "
+                    f"{statistics.median(last.warm_s) if last.warm_s else 0:.1f}s"
+                )
+                write_json(
+                    results_path,
+                    {
+                        "variant": variant,
+                        "weights": modal_app.WEIGHTS_KEY,
+                        "starts": [start.as_json() for start in measured],
+                        "summary": coldstart.summarize(measured, setup_starts, rate),
+                        "stopped": None,
+                    },
+                )
+    finally:
+        modal_app.app_stop()
+    summary = coldstart.summarize(measured, setup_starts, rate)
+    write_json(
+        results_path,
+        {
+            "variant": variant,
+            "weights": modal_app.WEIGHTS_KEY,
+            "starts": [start.as_json() for start in measured],
+            "summary": summary,
+            "stopped": failure,
+        },
+    )
+    if failure:
+        typer.echo(failure, err=True)
+    typer.echo(json.dumps(summary, indent=2))
+    typer.echo(f"wrote {results_path}")
 
 
 @app.command()

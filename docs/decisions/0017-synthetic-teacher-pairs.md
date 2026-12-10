@@ -113,7 +113,7 @@ None of these is a pattern curation could filter. At about one weak answer in se
 - **The base's errors are the ones a speaker would notice.** It leaves English words half translated, such as "pagtambok sa eartquake", and changes meaning, such as people who "lived" in Rome for a funeral. The trained model writes "Ang linog miigo" and has them travel there.
 - **The model closes about half the gap to the teacher.** DeepSeek V4.1 Flash scored 60.2 in the M2 baseline, so a 9B model still has room. DPO and votes are the next steps.
 - **No leak explains it.** The source text skips FLORES's own articles, and curation drops any pair near a FLORES sentence.
-- **Costs:** teacher translation $0.50, training $4.00, Modal $0.13 for both models, and the judge at batch prices on 198k input and 13k output tokens.
+- **Costs:** teacher translation $0.50, training $4.00, Modal $0.17 for both models as billed (the tracker said $0.13 before it counted CPU, memory and container starts, see `0020`), and the judge at batch prices on 198k input and 13k output tokens.
 
 The gate in the run config is partly met. The chrF++ gain is beyond its range and the judge win rate is above 55%. The guard set and the human check are not built until M4, so the model stays a candidate.
 

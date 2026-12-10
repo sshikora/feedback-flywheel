@@ -25,7 +25,7 @@ def worst_case_usd() -> float:
     """What one model can cost at most, since the GPU call stops at its timeout."""
     from flywheel.evals import modal_host
 
-    return modal_host.TIMEOUT_SECONDS * modal_host.GPU_USD_PER_SECOND
+    return modal_host.TIMEOUT_SECONDS * modal_host.USD_PER_SECOND
 
 
 def start_on_modal(spec: ModelSpec, segments: Sequence[EvalSegment], url: str | None) -> str:
@@ -60,7 +60,7 @@ def collect_from_modal(
         raise StillRunning(f"{type(err).__name__}: {err}") from err
     except Exception as err:
         raise HostError(f"{type(err).__name__}: {err}") from err
-    cost = seconds * modal_host.GPU_USD_PER_SECOND / max(len(segments), 1)
+    cost = seconds * modal_host.USD_PER_SECOND / max(len(segments), 1)
     return [
         TranslationRecord(
             segment_id=segment.id,

@@ -41,6 +41,8 @@ image = (
             "TORCHINDUCTOR_COMPILE_THREADS": "1",
             # FlashInfer's sampler compiles itself on first use, and this image has no nvcc.
             "VLLM_USE_FLASHINFER_SAMPLER": "0",
+            # Load every GPU kernel at start, so the snapshot holds them, not first use.
+            "CUDA_MODULE_LOADING": "EAGER",
         }
     )
     .add_local_python_source("flywheel")
@@ -88,28 +90,48 @@ def _post(path: str) -> None:
         pass
 
 
-def _warm_up() -> None:
-    """One short answer, so the first real request does not pay for first-use setup."""
+WARM_UP_TEXTS = (
+    "Good morning.",
+    "The market opens early on Saturdays, so we should leave before six.",
+    "Scientists say the storm could bring heavy rain to the central islands by Thursday "
+    "evening, and schools in several towns have already closed.",
+)
+
+
+def _warm_up() -> float:
+    """Answer requests shaped like the app's, so first-use setup happens here.
+
+    Same prompt, sampling settings and lengths as real traffic: a request that takes a
+    different path, such as default sampling, leaves setup for the first user.
+    Returns the seconds taken, which the container's log shows.
+    """
     import json
 
-    body = json.dumps(
-        {
-            "model": SERVED_NAME,
-            "messages": [{"role": "user", "content": "Translate to Cebuano: Good morning."}],
-            "max_tokens": 16,
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-    ).encode()
-    request = urllib.request.Request(
-        f"http://localhost:{PORT}/v1/chat/completions",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {os.environ['VLLM_API_KEY']}",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=300):
-        pass
+    from flywheel.evals.modal_host import SAMPLING
+    from flywheel.prompts import translation_prompt
+
+    started = time.monotonic()
+    for text in WARM_UP_TEXTS:
+        body = json.dumps(
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": translation_prompt(text, "ceb", "en")}],
+                "max_tokens": 128,
+                "chat_template_kwargs": {"enable_thinking": False},
+                **SAMPLING,
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"http://localhost:{PORT}/v1/chat/completions",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {os.environ['VLLM_API_KEY']}",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=300):
+            pass
+    return time.monotonic() - started
 
 
 @app.cls(
@@ -158,13 +180,16 @@ class Snapshot:
     def start(self) -> None:
         self.process = subprocess.Popen(_command(sleep_mode=True))
         _wait_ready(self.process)
-        _warm_up()
+        print(f"flywheel: warm-up before the snapshot took {_warm_up():.1f}s", flush=True)
         _post("/sleep?level=1")
 
     @modal.enter(snap=False)
     def wake(self) -> None:
+        """Move the weights back to the GPU. The snapshot already holds the warmed-up state."""
+        started = time.monotonic()
         _post("/wake_up")
         _wait_ready(self.process)
+        print(f"flywheel: woke in {time.monotonic() - started:.1f}s", flush=True)
 
     @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
     def serve(self) -> None:

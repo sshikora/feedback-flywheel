@@ -22,7 +22,7 @@ import httpx
 from flywheel.evals.modal_host import SAMPLING
 
 HEALTH_TIMEOUT_SECONDS = 30.0
-ANSWER_TIMEOUT_SECONDS = 120.0
+ANSWER_TIMEOUT_SECONDS = 45.0  # a warm answer takes about 4 seconds
 MAX_TOKENS = 512
 SHUTDOWN_SECONDS = 15.0  # a container is billed a little after its last request
 # A stopping container leaves the list before it stops answering, and a wake-up

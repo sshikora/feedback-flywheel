@@ -37,6 +37,7 @@ from flywheel.schema import (
     SourceText,
 )
 from flywheel.schema.export import stale_schemas, write_schemas
+from flywheel.schema.registry import LIVE as LIVE_STATUSES
 from flywheel.scrub import scrub_events
 from flywheel.storage import append_jsonl, read_jsonl, write_json, write_jsonl
 from flywheel.text import normalize_text
@@ -995,6 +996,44 @@ def _running_containers(app_id: str) -> int:
     return len(json.loads(listed.stdout or "[]"))
 
 
+@serve_app.command("deploy")
+def serve_deploy(model_id: str, yes: Confirm = False, data_dir: DataDir = Path("data")) -> None:
+    """Deploy the live endpoint for a model that passed the gate.
+
+    Deploying costs nothing until a request wakes it. Every route needs Modal's
+    proxy auth, and the vLLM key in `.cache/serve-key`.
+    """
+    registry = _registry(data_dir)
+    try:
+        record = registry.get(model_id)
+    except KeyError:
+        raise typer.BadParameter(f"{model_id} is not registered") from None
+    finally:
+        registry.close()
+    if record.status not in LIVE_STATUSES:
+        raise typer.BadParameter(
+            f"{model_id} is {record.status}; only a model that passed the gate goes live"
+        )
+    typer.echo(f"deploys {model_id} as the live endpoint, behind Modal's proxy auth")
+    if not yes:
+        typer.echo("Nothing was deployed. Pass --yes to deploy.")
+        return
+    _serve_key()
+    os.environ["FLYWHEEL_SERVE_MODE"] = "live"
+    os.environ["FLYWHEEL_SERVE_WEIGHTS"] = model_id
+    import modal
+
+    from flywheel.serve import modal_app
+
+    if not modal_app.LIVE or model_id != modal_app.WEIGHTS_KEY:
+        raise typer.BadParameter(
+            "the serving app was loaded with other settings; deploy on its own"
+        )
+    modal_app.app.deploy()
+    url = modal.Cls.from_name(modal_app.APP_NAME, "Snapshot")().serve.get_web_url()
+    typer.echo(f"live at {url}. The vLLM key is in {SERVE_KEY}.")
+
+
 @serve_app.command("test")
 def serve_test(
     variant: Annotated[str, typer.Argument(help="plain or snapshot.")],
@@ -1012,7 +1051,11 @@ def serve_test(
     data_dir: DataDir = Path("data"),
 ) -> None:
     """Measure cold starts of the serving endpoint, as the app would see them."""
+    os.environ["FLYWHEEL_SERVE_MODE"] = "test"
     from flywheel.serve import coldstart, modal_app
+
+    if modal_app.LIVE:
+        raise typer.BadParameter("the serving app was loaded in live mode; run the test on its own")
 
     classes = {"plain": "Plain", "snapshot": "Snapshot"}
     if variant not in classes:
@@ -1040,7 +1083,7 @@ def serve_test(
 
     modal_app.app.deploy()
     app_id = str(modal_app.app.app_id)
-    url = modal.Cls.from_name("flywheel-serve", classes[variant])().serve.get_web_url()
+    url = modal.Cls.from_name(modal_app.APP_NAME, classes[variant])().serve.get_web_url()
     results_path = data_dir / "serve" / f"coldstart-{variant}.json"
     measured: list[coldstart.Start] = []
     failure: str | None = None

@@ -1,8 +1,14 @@
 """The cold-start test's timing and budget logic, against a fake endpoint and clock."""
 
+from datetime import UTC, datetime
+
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+from flywheel.cli import app
+from flywheel.registry.store import Registry
+from flywheel.schema import ModelRecord
 from flywheel.serve import coldstart
 
 
@@ -88,3 +94,25 @@ def test_the_summary_leaves_out_setup_starts_but_counts_their_cost():
     assert summary["warm_s"]["median"] == 3.0
     assert summary["estimated_usd"] == 0.3
     assert coldstart.summarize([start(1)], 1, 0.001) == {"starts": 0}
+
+
+def test_only_a_model_that_passed_the_gate_can_be_deployed(tmp_path):
+    registry = Registry(tmp_path / "registry" / "registry.sqlite")
+    registry.register(
+        ModelRecord(
+            id="cand-1",
+            base_model="Org/Base",
+            method="sft",
+            dataset_hash="0" * 64,
+            run_config="configs/runs/cand-1.toml",
+            run_config_hash="1" * 64,
+            provider="together",
+            cost_usd=4.0,
+            status="candidate",
+            created_at=datetime(2026, 12, 11, tzinfo=UTC),
+        )
+    )
+    registry.close()
+    result = CliRunner().invoke(app, ["serve", "deploy", "cand-1", "--data-dir", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "candidate" in result.output

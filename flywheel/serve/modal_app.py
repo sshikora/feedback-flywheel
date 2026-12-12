@@ -23,12 +23,17 @@ import modal
 from flywheel.evals.modal_host import GPU, L4_USD_PER_HOUR, MAX_NUM_SEQS, WEIGHTS, volume
 
 WEIGHTS_KEY = os.environ.get("FLYWHEEL_SERVE_WEIGHTS", "qwen3.5-9b-sft-teacher-1")
+# The cold-start test deploys its own app, so it can never replace the live one.
+LIVE = os.environ.get("FLYWHEEL_SERVE_MODE", "live") == "live"
+APP_NAME = "flywheel-serve" if LIVE else "flywheel-serve-test"
 SERVED_NAME = "flywheel"
 PORT = 8000
 MAX_MODEL_LEN = 4096  # one sentence or short paragraph and its translation
 MAX_SERVING_SEQS = 8  # at most a few comparisons at once, and a smaller cache to save
 START_TIMEOUT_SECONDS = 600  # a start that takes longer than this fails, capping its cost
-IDLE_SECONDS = 2  # how long an idle container stays up; the test wants each start cold
+# How long an idle container stays up. Live, a visitor's later comparisons find it
+# awake; the test wants every start cold.
+IDLE_SECONDS = 180 if LIVE else 2
 CPU_CORES = 4.0
 MEMORY_MIB = 32768  # sleep mode moves the 17 GB of weights into this memory
 
@@ -47,7 +52,7 @@ image = (
     )
     .add_local_python_source("flywheel")
 )
-app = modal.App("flywheel-serve")
+app = modal.App(APP_NAME)
 secret = modal.Secret.from_name("flywheel-serve", required_keys=["VLLM_API_KEY"])
 assert MAX_SERVING_SEQS <= MAX_NUM_SEQS
 
@@ -152,7 +157,9 @@ class Plain:
         self.process = subprocess.Popen(_command(sleep_mode=False))
         _wait_ready(self.process)
 
-    @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
+    # Live, Modal's proxy auth guards every route, including vLLM's unkeyed
+    # sleep and wake routes, so only the app can reach the endpoint.
+    @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS, requires_proxy_auth=LIVE)
     def serve(self) -> None:
         pass
 
@@ -191,7 +198,9 @@ class Snapshot:
         _wait_ready(self.process)
         print(f"flywheel: woke in {time.monotonic() - started:.1f}s", flush=True)
 
-    @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
+    # Live, Modal's proxy auth guards every route, including vLLM's unkeyed
+    # sleep and wake routes, so only the app can reach the endpoint.
+    @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS, requires_proxy_auth=LIVE)
     def serve(self) -> None:
         pass
 
@@ -213,6 +222,4 @@ def app_stop() -> None:
     """Stop the deployed app, so its endpoint cannot be woken until the next deploy."""
     import subprocess
 
-    subprocess.run(
-        ["modal", "app", "stop", "flywheel-serve", "--yes"], check=True, capture_output=True
-    )
+    subprocess.run(["modal", "app", "stop", APP_NAME, "--yes"], check=True, capture_output=True)

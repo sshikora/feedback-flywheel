@@ -48,7 +48,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Training on Together, evaluation on Modal | Done, two models trained |
 | Promotion gate | Built, first candidate waiting on its human check, see [0019](docs/decisions/0019-promotion-gate.md) |
 | Serving host and cold-start test | Tested: Modal with GPU snapshots; a cold answer takes about 30 to 40 s, so the app will show the model's card when it arrives, see [0020](docs/decisions/0020-cold-start-test.md) |
-| Live in the translation app | Planned (M5) |
+| Live in the translation app | Built behind a flag that is off, waiting for the gate, see [0021](docs/decisions/0021-house-model-in-the-app.md) |
 | Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |
 
 The full design is in [PLAN.md](PLAN.md), and the reasoning behind major choices is in [docs/decisions](docs/decisions).

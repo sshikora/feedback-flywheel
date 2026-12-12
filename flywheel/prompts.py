@@ -1,9 +1,12 @@
 """The translation app's prompt, shared by evaluation and training.
 
-Matches `buildPlainPrompt` and `toneInstruction` in the app's
-providers/_enriched.ts, so a model is scored on, and trained with, the text the
-app actually sends. When the user leaves the source language on auto, the app
-asks for JSON with the detected language, and a trained model must answer that way.
+Follows `buildPlainPrompt` and `toneInstruction` in the app's
+providers/_enriched.ts, with one difference: this prompt names the languages,
+where the app's plain prompt for other models passes their codes ("from en to
+ceb"). The app's house-model provider sends this prompt as written, so the
+model is served with the text it was trained and scored on. When the user
+leaves the source language on auto, the app asks for JSON with the detected
+language, and a trained model must answer that way.
 """
 
 import json

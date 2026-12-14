@@ -17,6 +17,7 @@ import os
 import subprocess
 import time
 import urllib.request
+from typing import Any
 
 import modal
 
@@ -48,6 +49,10 @@ image = (
             "VLLM_USE_FLASHINFER_SAMPLER": "0",
             # Load every GPU kernel at start, so the snapshot holds them, not first use.
             "CUDA_MODULE_LOADING": "EAGER",
+            # The container imports this module again, so it needs the same choices
+            # the deploy made: which app, and which weights.
+            "FLYWHEEL_SERVE_MODE": "live" if LIVE else "test",
+            "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY,
         }
     )
     .add_local_python_source("flywheel")
@@ -57,13 +62,32 @@ secret = modal.Secret.from_name("flywheel-serve", required_keys=["VLLM_API_KEY"]
 assert MAX_SERVING_SEQS <= MAX_NUM_SEQS
 
 
-def _command(sleep_mode: bool) -> list[str]:
+# The adapter test: one base model with each trained model's LoRA adapter on top,
+# so one GPU could serve every language. Test only, for now.
+BASE_KEY = "hf--Qwen--Qwen3.5-9B"
+ADAPTERS = {"cebuano": "qwen3.5-9b-sft-teacher-1", "human-pairs": "qwen3.5-9b-sft-opus-1"}
+ADAPTER_DIR = f"{WEIGHTS}/adapters"
+MAX_LORA_RANK = 64
+DRIVER_TIMEOUT_SECONDS = 2400  # the adapter test stops here, about $0.80 of GPU time at most
+
+
+def _command(sleep_mode: bool, adapters: bool = False) -> list[str]:
+    lora = [
+        "--enable-lora",
+        "--max-lora-rank",
+        str(MAX_LORA_RANK),
+        "--max-loras",
+        str(len(ADAPTERS)),
+        "--lora-modules",
+        *(f"{name}={ADAPTER_DIR}/{key}" for name, key in ADAPTERS.items()),
+    ]
     return [
         "vllm",
         "serve",
-        f"{WEIGHTS}/{WEIGHTS_KEY}",
+        f"{WEIGHTS}/{BASE_KEY if adapters else WEIGHTS_KEY}",
         "--served-model-name",
         SERVED_NAME,
+        *(lora if adapters else []),
         "--host",
         "0.0.0.0",
         "--port",
@@ -103,7 +127,7 @@ WARM_UP_TEXTS = (
 )
 
 
-def _warm_up() -> float:
+def _warm_up(model: str = SERVED_NAME) -> float:
     """Answer requests shaped like the app's, so first-use setup happens here.
 
     Same prompt, sampling settings and lengths as real traffic: a request that takes a
@@ -119,7 +143,7 @@ def _warm_up() -> float:
     for text in WARM_UP_TEXTS:
         body = json.dumps(
             {
-                "model": SERVED_NAME,
+                "model": model,
                 "messages": [{"role": "user", "content": translation_prompt(text, "ceb", "en")}],
                 "max_tokens": 128,
                 "chat_template_kwargs": {"enable_thinking": False},
@@ -207,6 +231,92 @@ class Snapshot:
     @modal.exit()
     def stop(self) -> None:
         self.process.terminate()
+
+
+if not LIVE:
+
+    @app.cls(
+        image=image,
+        gpu=GPU,
+        cpu=CPU_CORES,
+        memory=MEMORY_MIB,
+        volumes={WEIGHTS: volume},
+        secrets=[secret],
+        timeout=START_TIMEOUT_SECONDS,
+        scaledown_window=IDLE_SECONDS,
+        max_containers=1,
+    )
+    @modal.concurrent(max_inputs=MAX_SERVING_SEQS)
+    class Adapters:
+        """The base model with every adapter, loading from the volume on each start."""
+
+        @modal.enter()
+        def start(self) -> None:
+            self.process = subprocess.Popen(_command(sleep_mode=False, adapters=True))
+            _wait_ready(self.process)
+
+        @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
+        def serve(self) -> None:
+            pass
+
+        @modal.exit()
+        def stop(self) -> None:
+            self.process.terminate()
+
+    @app.cls(
+        image=image,
+        gpu=GPU,
+        cpu=CPU_CORES,
+        memory=MEMORY_MIB,
+        volumes={WEIGHTS: volume},
+        secrets=[secret],
+        timeout=START_TIMEOUT_SECONDS,
+        scaledown_window=IDLE_SECONDS,
+        max_containers=1,
+        enable_memory_snapshot=True,
+        experimental_options={"enable_gpu_snapshot": True},
+    )
+    @modal.concurrent(max_inputs=MAX_SERVING_SEQS)
+    class AdapterSnapshot:
+        """The same, restored from a snapshot taken after every adapter has answered."""
+
+        @modal.enter(snap=True)
+        def start(self) -> None:
+            self.process = subprocess.Popen(_command(sleep_mode=True, adapters=True))
+            _wait_ready(self.process)
+            took = sum(_warm_up(name) for name in ADAPTERS)
+            print(f"flywheel: warm-up before the snapshot took {took:.1f}s", flush=True)
+            _post("/sleep?level=1")
+
+        @modal.enter(snap=False)
+        def wake(self) -> None:
+            started = time.monotonic()
+            _post("/wake_up")
+            _wait_ready(self.process)
+            print(f"flywheel: woke in {time.monotonic() - started:.1f}s", flush=True)
+
+        @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
+        def serve(self) -> None:
+            pass
+
+        @modal.exit()
+        def stop(self) -> None:
+            self.process.terminate()
+
+    # Drives the adapter test from Modal, so it doesn't depend on this machine
+    # staying awake. Its timeout bounds how long the GPU endpoints can be kept busy.
+    driver_image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .uv_pip_install("httpx==0.28.1")
+        .env({"FLYWHEEL_SERVE_MODE": "test", "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY})
+        .add_local_python_source("flywheel")
+    )
+
+    @app.function(image=driver_image, timeout=DRIVER_TIMEOUT_SECONDS)
+    def drive_adapter_test(spec: dict[str, Any]) -> dict[str, Any]:
+        from flywheel.serve import coldstart
+
+        return coldstart.drive_adapters(**spec)
 
 
 def usd_per_second() -> float:

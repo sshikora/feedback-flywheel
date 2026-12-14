@@ -1034,6 +1034,127 @@ def serve_deploy(model_id: str, yes: Confirm = False, data_dir: DataDir = Path("
     typer.echo(f"live at {url}. The vLLM key is in {SERVE_KEY}.")
 
 
+# Saved answers from each merged model's own eval, to compare the adapters with.
+MERGED_RUNS = {
+    "cebuano": ("sft-teacher-1-vs-base", "flywheel/qwen3.5-9b-sft-teacher-1"),
+    "human-pairs": ("sft-opus-1-vs-base", "flywheel/qwen3.5-9b-sft-opus-1"),
+}
+
+
+@serve_app.command("test-adapters")
+def serve_test_adapters(
+    sentences: Annotated[int, typer.Option(min=10, help="Sentences per adapter.")] = 100,
+    timed: Annotated[int, typer.Option(min=2, help="Answers timed one at a time.")] = 10,
+    snapshot_starts: Annotated[int, typer.Option(min=0, help="Restored starts to time.")] = 2,
+    yes: Confirm = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Serve one base model with every trained adapter, and check quality and speed.
+
+    The requests run from a small Modal container, so a sleeping laptop can't
+    break the test; rerun the command to collect a run that is still going.
+    """
+    os.environ["FLYWHEEL_SERVE_MODE"] = "test"
+    from flywheel.evals import metrics
+    from flywheel.serve import modal_app
+
+    if modal_app.LIVE:
+        raise typer.BadParameter("the serving app was loaded in live mode; run the test on its own")
+    rate = modal_app.usd_per_second()
+    typer.echo(
+        f"one start with {len(modal_app.ADAPTERS)} adapters on {modal_app.BASE_KEY}: "
+        f"{sentences} sentences each and {2 * timed} timed answers, then "
+        f"{snapshot_starts} restored starts after the snapshot is made. "
+        f"At ${rate * 3600:.2f} an hour; the driver stops after "
+        f"{modal_app.DRIVER_TIMEOUT_SECONDS // 60} minutes, about "
+        f"${modal_app.DRIVER_TIMEOUT_SECONDS * rate:.2f} at most."
+    )
+    if not yes:
+        typer.echo("Nothing was started. Pass --yes to run this.")
+        return
+
+    segments = _load_segments(EvalConfig.from_toml(Path("configs/eval.baseline.toml")), data_dir)
+    chosen = judging.choose_segments(segments, sentences, "flywheel-v1")
+    prompts = [translating.build_prompt(segment) for segment in chosen]
+    references = [segment.reference for segment in chosen]
+    key = _serve_key()
+    import modal
+
+    path = data_dir / "serve" / "adapters.json"
+    call_path = data_dir / "serve" / "adapters-call.json"
+    pending = json.loads(call_path.read_text()) if call_path.exists() else None
+    if pending is None:
+        modal_app.app.deploy()
+
+        def endpoint(name: str) -> str:
+            return str(modal.Cls.from_name(modal_app.APP_NAME, name)().serve.get_web_url())
+
+        spec = {
+            "urls": {"plain": endpoint("Adapters"), "snapshot": endpoint("AdapterSnapshot")},
+            "key": key,
+            "prompts": prompts,
+            "adapters": list(modal_app.ADAPTERS),
+            "timed": timed,
+            "snapshot_starts": 1 + snapshot_starts,
+            "start_limit": float(modal_app.START_TIMEOUT_SECONDS),
+            "idle_seconds": float(modal_app.IDLE_SECONDS),
+            "workers": modal_app.MAX_SERVING_SEQS,
+        }
+        driver = modal.Function.from_name(modal_app.APP_NAME, "drive_adapter_test")
+        call_id = driver.spawn(spec).object_id
+        write_json(call_path, {"call_id": call_id, "started": datetime.now(UTC).isoformat()})
+        typer.echo(f"started on Modal as {call_id}; it runs for up to 40 minutes")
+    else:
+        call_id = pending["call_id"]
+        typer.echo(f"collecting {call_id}, started {pending['started']}")
+    raw: dict[str, Any] | None = None
+    try:
+        while raw is None:
+            try:
+                raw = modal.FunctionCall.from_id(call_id).get(timeout=120)
+            except (TimeoutError, modal.exception.ConnectionError, OSError):
+                typer.echo("still running")
+    except modal.exception.Error as err:
+        raw = {"stopped": f"the driver failed: {err}"}
+    finally:
+        if raw is not None:
+            modal_app.app_stop()
+            call_path.unlink(missing_ok=True)
+
+    results: dict[str, Any] = {"base": modal_app.BASE_KEY, "adapters": modal_app.ADAPTERS}
+    results |= {k: v for k, v in raw.items() if k != "answers"}
+    quality: dict[str, Any] = {}
+    for name, answers in (raw.get("answers") or {}).items():
+        run, model_id = MERGED_RUNS[name]
+        merged = translating.read_translations(data_dir / "runs" / run / "translations.jsonl")
+        kept = [i for i, segment in enumerate(chosen) if (model_id, segment.id) in merged]
+        ours = metrics.chrf_stats([answers[i] for i in kept], [references[i] for i in kept])
+        theirs = metrics.chrf_stats(
+            [merged[(model_id, chosen[i].id)].output or "" for i in kept],
+            [references[i] for i in kept],
+        )
+        weights = metrics.resample_weights(len(kept), 2000, f"flywheel-v1|adapters|{name}")
+        difference = metrics.chrf_difference(ours, theirs, weights)
+        quality[name] = {
+            "sentences": len(kept),
+            "adapter_chrf": round(metrics.chrf(ours), 2),
+            "merged_chrf": round(metrics.chrf(theirs), 2),
+            "difference": {k: round(v, 2) for k, v in difference._asdict().items()},
+            "examples": [
+                {"adapter": answers[i], "merged": merged[(model_id, chosen[i].id)].output}
+                for i in kept[:3]
+            ],
+        }
+        typer.echo(f"{name}: adapter minus merged chrF++ {quality[name]['difference']}")
+    results["quality"] = quality
+    write_json(path, results)
+    if results.get("stopped"):
+        typer.echo(str(results["stopped"]), err=True)
+    for start in results.get("snapshot_starts", []):
+        typer.echo(f"snapshot start: {start}")
+    typer.echo(f"wrote {path}")
+
+
 @serve_app.command("test")
 def serve_test(
     variant: Annotated[str, typer.Argument(help="plain or snapshot.")],

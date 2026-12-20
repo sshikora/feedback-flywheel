@@ -77,18 +77,24 @@ class Probe:
             self.pause(1.0)
         raise StartFailed(f"not ready after {self.start_limit_s:.0f} seconds")
 
-    def translate(self, prompt: str) -> tuple[str, float]:
-        """One answer, as the app would ask for it. Returns the text and seconds taken."""
+    def translate(
+        self, prompt: str, model: str | None = None, seed: int | None = None
+    ) -> tuple[str, float]:
+        """One answer, as the app would ask for it. Returns the text and seconds taken.
+
+        `model` picks an adapter on an endpoint that serves several.
+        """
         started = self.clock()
         response = self.client.post(
             f"{self.url}/v1/chat/completions",
             headers={"Authorization": f"Bearer {self.key}"},
             json={
-                "model": self.model,
+                "model": model or self.model,
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": MAX_TOKENS,
                 "chat_template_kwargs": {"enable_thinking": False},
                 **SAMPLING,
+                **({"seed": seed} if seed is not None else {}),
             },
             timeout=ANSWER_TIMEOUT_SECONDS,
         )
@@ -158,3 +164,59 @@ def summarize(starts: Sequence[Start], setup: int, usd_per_second: float) -> dic
         "up_s_per_start": round(statistics.mean(s.up_s for s in measured), 1),
         "estimated_usd": round(sum(s.up_s for s in starts) * usd_per_second, 3),
     }
+
+
+def drive_adapters(
+    urls: dict[str, str],
+    key: str,
+    prompts: list[str],
+    adapters: list[str],
+    timed: int,
+    snapshot_starts: int,
+    start_limit: float,
+    idle_seconds: float,
+    workers: int,
+) -> dict[str, Any]:
+    """The adapter test, run where nothing sleeps: on a small Modal container.
+
+    `urls` maps "plain" and "snapshot" to the two endpoints. Every adapter answers
+    every prompt once, with a fixed seed, for the quality check; then answers are
+    timed one at a time, on the same adapter and alternating; then the snapshot
+    endpoint is started cold `snapshot_starts` times, the first of them making the
+    snapshot. Answers come back raw, and the caller scores them.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    results: dict[str, Any] = {}
+    try:
+        with httpx.Client() as client:
+            plain = Probe(client, urls["plain"], key, adapters[0], start_limit)
+            results["plain_ready_s"] = round(plain.ready(), 1)
+            answers: dict[str, list[str]] = {}
+            for name in adapters:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    answers[name] = list(
+                        pool.map(lambda p, n=name: plain.translate(p, n, seed=1)[0], prompts)
+                    )
+            results["answers"] = answers
+            sample = prompts[:timed]
+            results["timed_s"] = {
+                "same_adapter": [round(plain.translate(p, adapters[0])[1], 2) for p in sample],
+                "alternating": [
+                    round(plain.translate(p, adapters[i % len(adapters)])[1], 2)
+                    for i, p in enumerate(sample)
+                ],
+            }
+            snap = Probe(client, urls["snapshot"], key, adapters[0], start_limit)
+            starts = []
+            for index in range(snapshot_starts):
+                # This container can't list Modal's containers, so it waits out
+                # the idle window and the shutdown instead.
+                time.sleep(idle_seconds + SHUTDOWN_SECONDS + SETTLE_SECONDS)
+                ready = snap.ready()
+                first = {name: round(snap.translate(prompts[0], name)[1], 2) for name in adapters}
+                starts.append({"ready_s": round(ready, 1), "first_s": first, "setup": index == 0})
+            results["snapshot_starts"] = starts
+    except (StartFailed, httpx.HTTPError) as err:
+        results["stopped"] = f"failed: {type(err).__name__}: {err}"
+    return results

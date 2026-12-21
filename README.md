@@ -21,7 +21,7 @@ An open 9B model, fine-tuned for about $5, closes more than half the gap to the 
 | Qwen3.5 9B, trained on human pairs only | 46.10 [45.46, 46.77] | 50%, a tie |
 | Qwen3.5 9B, untrained | 45.79 [45.24, 46.39] | |
 
-The trained model is a candidate. It has passed the gate's chrF++, judge and guard set checks. It goes live in the app once it also passes a blind human check ([0019](docs/decisions/0019-promotion-gate.md)).
+The trained model passed the full promotion gate and is the challenger ([0019](docs/decisions/0019-promotion-gate.md)). In a blind round, a native speaker scored it 3.41 of 5 for adequacy, against 2.55 for the untrained model and 4.64 for Gemini 3.8 Flash. It is clearly better than where it started, and still well short of the app's best model.
 
 ### How it got there
 
@@ -46,7 +46,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Datasets: SFT and DPO builders, hashed snapshots, data cards | Done |
 | Registry: run configs, status history, model cards | Done |
 | Training on Together, evaluation on Modal | Done, two models trained |
-| Promotion gate | Built, first candidate waiting on its human check, see [0019](docs/decisions/0019-promotion-gate.md) |
+| Promotion gate | Built; the first model passed and is the challenger, see [0019](docs/decisions/0019-promotion-gate.md) |
 | Serving host and cold-start test | Tested: Modal with GPU snapshots; a cold answer takes about 30 to 40 s, so the app will show the model's card when it arrives, see [0020](docs/decisions/0020-cold-start-test.md) |
 | Live in the translation app | Built behind a flag that is off, waiting for the gate, see [0021](docs/decisions/0021-house-model-in-the-app.md) |
 | Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |

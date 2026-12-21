@@ -43,7 +43,15 @@ The Llama naming rule conflicts with the planned name, AI Translate Cebuano.
 | Gemma 4 26B A4B | 4.64 (4.51 to 4.77) | 4.67 (4.54 to 4.78) |
 | Qwen3.5 9B | 2.98 (2.76 to 3.19) | 3.26 (3.07 to 3.45) |
 
-The speaker finds Qwen3.5 9B as far behind as chrF++ does, so **Qwen3.5 9B is the base model.** Gemma 4 26B A4B rates the same as Gemini, which confirms it has little to learn from the app's models. Round m2-b repeats the sentences in a new order to measure the speaker's consistency.
+The speaker finds Qwen3.5 9B as far behind as chrF++ does, so **Qwen3.5 9B is the base model.** Gemma 4 26B A4B rates the same as Gemini, which confirms it has little to learn from the app's models. **Human round m2-b, 2026-12-21.** The same speaker scored the same sentences in a new order, three to five weeks later, with all hidden checks passed. Their agreement with their own first round is 0.74 for adequacy and 0.71 for fluency (Krippendorff's alpha), above the plan's bar of 0.667. The second round gave the same picture:
+
+| Model | Adequacy, 95% range | Fluency, 95% range |
+|---|---|---|
+| Gemini 3.8 Flash | 4.64 (4.49 to 4.77) | 4.64 (4.49 to 4.77) |
+| Gemma 4 26B A4B | 4.53 (4.38 to 4.67) | 4.56 (4.42 to 4.69) |
+| Qwen3.5 9B | 2.44 (2.25 to 2.63) | 2.71 (2.57 to 2.87) |
+
+The choice of Qwen3.5 9B stands.
 
 **Found during these checks.** Google's Gemini API terms say "You may not use the Services to develop models that compete with the Services." Training on votes where the chosen answer came from Gemini could fall under that clause. This is a training data question, not a base model one, and it is settled at M3, before the first upload. One option is to drop Gemini-written answers from training targets and keep them for evaluation. Gemma 4 31B is Apache 2.0, and DeepSeek's terms were not checked.
 

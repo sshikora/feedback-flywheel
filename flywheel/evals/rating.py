@@ -163,7 +163,7 @@ def import_sheet(
         if reader.fieldnames is None or not set(HEADER) <= set(reader.fieldnames):
             raise ValueError(f"{path}: expected the columns {HEADER}")
         for line in reader:
-            row = line["row"].strip()
+            row = _restore_row(line["row"].strip(), key)
             if row not in key:
                 raise ValueError(f"{path}: row {row!r} is not in the key for this round")
             if row in seen:
@@ -189,6 +189,18 @@ def import_sheet(
     if unseen:
         raise ValueError(f"{path}: {len(unseen)} rows from the key are missing")
     return Imported(ratings, len(key) - len(ratings))
+
+
+def _restore_row(row: str, key: Mapping[str, object]) -> str:
+    """Undo a spreadsheet reading an all-digit row id as a number.
+
+    Row ids are hex, so some are all digits, and a spreadsheet drops their leading
+    zeros. The id is restored only when exactly one id in the key matches.
+    """
+    if row in key or not row.isdigit():
+        return row
+    matches = [known for known in key if known.isdigit() and known.lstrip("0") == row]
+    return matches[0] if len(matches) == 1 else row
 
 
 def check_pass_rate(ratings: Iterable[HumanRating]) -> float | None:

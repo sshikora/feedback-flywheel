@@ -584,6 +584,16 @@ class TestRating:
         path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
         assert rating.import_sheet(path, rating.key_entries(rows), "r", "r1").ratings
 
+    def test_a_row_id_that_lost_its_leading_zeros_is_restored(self, tmp_path):
+        rows = sheet_rows(make_segments())
+        renamed = [rows[0]._replace(row="0040379485"), *rows[1:]]
+        path = tmp_path / "scored.csv"
+        write_scores(path, renamed)
+        text = path.read_text().replace("0040379485", "40379485", 1)
+        path.write_text(text)
+        imported = rating.import_sheet(path, rating.key_entries(renamed), "r", "r1")
+        assert len(imported.ratings) == len(renamed)
+
     def test_careless_rounds_are_dropped(self):
         def score(check, adequacy, rater="careful"):
             return HumanRating(

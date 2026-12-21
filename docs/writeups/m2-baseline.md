@@ -88,7 +88,7 @@ The speaker agrees with chrF++ and the judge on the order, and on Qwen3.5 9B's g
 
 So the base model choice stands. Qwen3.5 9B's gap is one a reader sees, not an artifact of the metric, and Gemma 4 26B A4B has little left to learn from the app's models.
 
-These are one person's scores from one sitting. A second round, with the same sentences in a new order a few weeks later, will measure how consistent they are.
+A second round, with the same sentences in a new order three to five weeks later, measured how consistent the speaker is. Their agreement with their own first round is 0.74 for adequacy and 0.71 for fluency (Krippendorff's alpha, where 1 is perfect and 0 is chance), above the bar of 0.667 set before the rounds. Round two scored Gemini 4.64, Gemma 4.53 and Qwen3.5 9B 2.44 for adequacy, the same order and gaps as round one. These are still one person's scores.
 
 ## Limits
 

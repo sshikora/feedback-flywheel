@@ -1,6 +1,6 @@
 # 0023: The automated cycle, and an audit after release
 
-**Status:** Accepted, 2026-12-25. The command is built. Running it on a schedule on Modal comes next, and votes train only once the app's privacy page names Together AI.
+**Status:** Accepted, 2026-12-25. The command is built, and the app's privacy page has named Together AI since 07:02 UTC that day, so votes cast from 07:03 on may train. Running it on a schedule on Modal comes next.
 
 **Context.** `0018` left two questions for M6. How does the loop receive the app's votes, and does each new version wait for a native-speaker round before release, or get audited after? The first version's human round took about ten days to come back. A loop that waits that long on every version is automated only up to the gate. `0009` also requires that votes train only after the privacy page names the training provider, and only votes cast after that change.
 
@@ -13,7 +13,7 @@
   - A failed audit rolls back. The new version is retired, and the one it replaced comes back and is redeployed, all in one registry transaction with the evidence. This is the only way a status moves back (`0013`).
   - If no earlier version exists, the endpoint is stopped and the app's switch should be turned off.
   - The first version keeps the human check it was registered with, which it passed (`0019`).
-- **Votes train once the privacy page names Together.** The app's about page will say that votes on comparisons into Cebuano train AI Translate Cebuano at Together AI. It names what is removed first and says the training file is deleted after each run. The cycle config's `training_from` is the moment that page goes live, and votes before it never train.
+- **Votes train once the privacy page names Together.** The app's about page will say that votes on comparisons into Cebuano train AI Translate Cebuano at Together AI. It names what is removed first and says the training file is deleted after each run. The cycle config's `training_from` is the moment that page went live, 2026-12-25 at 07:03 UTC, the minute after the app's deploy finished. Votes before it never train.
   - The flywheel now deletes each training file from Together once its job has finished. Together says it does not train on customer data without opt-in, but it states no retention period for uploaded files, so the deletion is ours to do.
   - The scrubber removes emails, phone, card and ID numbers, IP addresses and keys, but not names, and the page says so.
 - **The cycle follows data, not the calendar** (`0008`). `flywheel cycle` moves the loop forward each time it runs, and stops when it must wait:

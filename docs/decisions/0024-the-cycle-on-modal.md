@@ -1,6 +1,6 @@
 # 0024: The cycle runs on Modal, once a day
 
-**Status:** Accepted, 2026-12-25. Built. It runs once the setup script has made its keys.
+**Status:** Accepted, 2026-12-25. Deployed on 2026-12-26, and it runs every day.
 
 **Context.** `0023` built `flywheel cycle` and Seth chose to run it on a Modal schedule. Until now the pipeline's data lived on a laptop, and the app's votes reached it as a file exported by hand. A loop that depends on a laptop being awake, and on someone exporting a table, is not automated.
 
@@ -20,6 +20,8 @@
   - `flywheel remote status` shows the live version, the stage, this month's spending and the recent log.
   - `flywheel remote sheet <name>` fetches the blind sheet for the speaker. Its key stays on the volume.
   - `flywheel remote audit <name> <scored.csv>` imports the scored sheet on Modal and decides, rolling back on a failure.
+
+**First run, 2026-12-26.** Seth ran the setup script, the volume was seeded with 61 files (41 MB), and the schedule was deployed. A pass on Modal without spending scanned the table and rebuilt the same snapshot the live model trained on. It found 0 votes into Cebuano, and nothing to do. To make sure the filter was not missing votes, a count-only scan (no text returned) found that the table held 10 comparisons. One was voted, into another language, and 3 were unvoted ones into Cebuano, which expire after an hour. The loop is waiting on traffic, not on the pipeline.
 
 **Cost.** A pass with nothing to do runs one small CPU container for a minute or two, a few cents a month. Training and evaluation cost what they did by hand, inside the $25 monthly budget. Each GPU call keeps its own timeout.
 

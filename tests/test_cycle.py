@@ -245,3 +245,81 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
         assert deployed == ["v1"]
     again = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
     assert "already decided" in again.output
+
+
+def test_the_scan_asks_only_for_votes_into_the_language_and_reads_every_page(tmp_path):
+    import json
+
+    from flywheel.cycle.scan import scan_votes, write_scan
+    from flywheel.ingest.comparisons import load_comparisons
+
+    fixture = json.loads(Path("tests/fixtures/comparisons_scan.json").read_text())["Items"]
+    asked: dict[str, object] = {}
+
+    class Pages:
+        def paginate(self, **kwargs):
+            asked.update(kwargs)
+            return [{"Items": fixture[:1]}, {"Items": fixture[1:]}, {}]
+
+    class Client:
+        def get_paginator(self, name):
+            assert name == "scan"
+            return Pages()
+
+    items = scan_votes(Client(), "app-comparisons", "ceb")
+    assert items == fixture
+    assert asked["TableName"] == "app-comparisons"
+    assert asked["ExpressionAttributeValues"] == {":target": {"S": "ceb"}}
+    assert "attribute_exists(#vote)" in str(asked["FilterExpression"])
+    path = tmp_path / "scan" / "comparisons.json"
+    write_scan(path, items)
+    assert path.stat().st_mode & 0o077 == 0
+    assert load_comparisons(path).events
+
+
+def test_seeding_leaves_out_weights_and_the_archive(tmp_path):
+    from flywheel.cli import seed_files
+
+    data = tmp_path / "data"
+    for name in (
+        "registry/registry.sqlite",
+        "training/v1/state.json",
+        "training/v1/adapter.tar.zst",
+        "archive/old/pr.json",
+        "events/opus.jsonl",
+        "cycle/.DS_Store",
+    ):
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        (data / name).write_text("x")
+    names = [path.relative_to(data).as_posix() for path in seed_files(data)]
+    assert names == ["events/opus.jsonl", "registry/registry.sqlite", "training/v1/state.json"]
+
+
+def test_status_names_the_live_version_the_stage_and_the_spend(tmp_path):
+    from datetime import UTC, datetime
+
+    from typer.testing import CliRunner
+
+    from flywheel import cli
+
+    data = tmp_path / "data"
+    CycleState(stage="audit", run="v2", log=["2026-12-26 06:01 v2 is live"]).save(
+        data / "cycle" / "state.json"
+    )
+    ledger.record(data / "cycle" / "ledger.jsonl", "v2", "training", 4.5, datetime.now(UTC))
+    result = CliRunner().invoke(cli.app, ["status", "--data-dir", str(data)])
+    assert result.exit_code == 0, result.output
+    assert "live: none" in result.output
+    assert "stage: audit (v2)" in result.output
+    assert "$4.50 of $25.00" in result.output
+    assert "flywheel remote sheet v2" in result.output
+    assert "v2 is live" in result.output
+
+
+def test_on_modal_the_serve_key_comes_from_its_secret(monkeypatch, tmp_path):
+    from flywheel import cli
+
+    monkeypatch.setattr(cli, "SERVE_KEY", tmp_path / "missing")
+    monkeypatch.setenv("VLLM_API_KEY", "from-the-secret")
+    assert cli._serve_key() == "from-the-secret"
+    assert not (tmp_path / "missing").exists()

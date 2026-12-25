@@ -113,6 +113,17 @@ uv run flywheel cycle --comparisons <export.json> --yes   # trains, evaluates an
 uv run flywheel audit decide <name>                        # after the audit sheet comes back scored
 ```
 
+On Modal it runs once a day against a private data volume, and reads new votes from the app's DynamoDB table with a key that may only scan it ([0024](docs/decisions/0024-the-cycle-on-modal.md)):
+
+```sh
+deploy/cycle-setup.sh                         # once: the read-only AWS key and the Modal secrets
+uv run flywheel remote seed --yes             # once: copy data/ to the volume, without weights
+uv run flywheel remote deploy                 # the daily schedule
+uv run flywheel remote status                 # the live version, the stage, the month's spending
+uv run flywheel remote sheet <name>           # the blind audit sheet for the speaker
+uv run flywheel remote audit <name> <scored.csv>
+```
+
 [configs/cycle.toml](configs/cycle.toml) sets how many new votes start a run and the monthly budget. It also holds the template for each run's config, which is written and hashed before training. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.
 
 ## How curation protects the evaluation

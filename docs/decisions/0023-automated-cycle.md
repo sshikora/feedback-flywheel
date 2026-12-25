@@ -1,6 +1,6 @@
 # 0023: The automated cycle, and an audit after release
 
-**Status:** Accepted, 2026-12-25. The command is built, and the app's privacy page has named Together AI since 07:02 UTC that day, so votes cast from 07:03 on may train. Running it on a schedule on Modal comes next.
+**Status:** Accepted, 2026-12-25. The command is built, and the app's privacy page has named Together AI since 07:02 UTC that day, so votes cast from 07:03 on may train. It runs on Modal once a day (`0024`).
 
 **Context.** `0018` left two questions for M6. How does the loop receive the app's votes, and does each new version wait for a native-speaker round before release, or get audited after? The first version's human round took about ten days to come back. A loop that waits that long on every version is automated only up to the gate. `0009` also requires that votes train only after the privacy page names the training provider, and only votes cast after that change.
 
@@ -26,7 +26,7 @@
   7. Go live, and write the audit sheet.
   8. Wait for the audit.
 - **Spending needs `--yes`.** Without it, the cycle reports what it would do and sends nothing, not even the training file. The scheduled job runs with it, inside the budget. A ledger records what each run spent.
-- **It will run on Modal, on a schedule.** The data and registry go to a private Modal volume, and the keys to Modal secrets. Nothing depends on a laptop, and user data never reaches GitHub. That is the next change.
+- **It runs on Modal, on a schedule** (`0024`). The data and registry are on a private Modal volume, and the keys are in Modal secrets. Nothing depends on a laptop, and user data never reaches GitHub.
 
 **First run.** On the current data, `flywheel cycle` rebuilt the same Cebuano snapshot the live model trained on. It found 0 votes cleared for training and did nothing, as expected before the privacy page changes.
 

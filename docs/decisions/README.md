@@ -26,3 +26,4 @@ One short file per decision, so a reader can see the reasoning as well as the ou
 | [0020](0020-cold-start-test.md) | Cold-start test: Modal with GPU snapshots; the 12-second rule not met as written; Modal's real bill | Accepted; options 1 to 3 chosen |
 | [0021](0021-house-model-in-the-app.md) | How the app shows a model that wakes slowly | Accepted; live since 2026-12-25 |
 | [0022](0022-one-gpu-many-adapters.md) | One GPU can serve many languages' adapters: same quality, about twice as slow per answer | Accepted as the way to add languages; not live |
+| [0023](0023-automated-cycle.md) | The automated cycle, and an audit after release | Accepted; scheduling on Modal next |

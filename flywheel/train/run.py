@@ -41,6 +41,7 @@ class TrainingState(BaseModel):
     submitted_at: datetime | None = None
     job: dict[str, Any] | None = None
     weights: str | None = None
+    file_deleted: bool = False
 
     @classmethod
     def load(cls, path: Path) -> "TrainingState":
@@ -131,6 +132,24 @@ def refresh(data_dir: Path, name: str, client: Together) -> TrainingState:
     job = client.job(state.job_id)
     state.job = job
     state.status = str(job.get("status", state.status))
+    state.save(state_path)
+    return state
+
+
+def delete_training_file(data_dir: Path, name: str, client: Together) -> TrainingState:
+    """Delete the uploaded training file once the job has finished with it.
+
+    The app's privacy page promises this for every run that trains on votes. A job
+    that is still running keeps its file.
+    """
+    state_path = run_dir(data_dir, name) / "state.json"
+    state = TrainingState.load(state_path)
+    if state.file_deleted or state.file_id is None:
+        return state
+    if state.job_id is not None and state.status not in TERMINAL:
+        return state
+    client.delete_file(state.file_id)
+    state.file_deleted = True
     state.save(state_path)
     return state
 

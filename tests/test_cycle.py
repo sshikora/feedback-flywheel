@@ -1,0 +1,245 @@
+"""The loop's order and rules, with every step faked."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from flywheel.cycle import ledger
+from flywheel.cycle.run import CycleState, Settings, Steps, advance
+
+
+@dataclass
+class World:
+    votes: int = 300
+    live: str | None = "v1"
+    price: float = 4.0
+    training: str = "running"
+    evaluated: bool = True
+    gate: str = "pass"
+    audited: bool = False
+    spent: float = 0.0
+    calls: list[str] = field(default_factory=list)
+    spends: list[tuple[str, str, float]] = field(default_factory=list)
+
+    def steps(self) -> Steps:
+        def call(name, value=None):
+            def step(*args):
+                self.calls.append(name)
+                return value() if callable(value) else value
+
+            return step
+
+        def spend(run, kind, usd):
+            self.spends.append((run, kind, usd))
+            self.spent += usd
+
+        return Steps(
+            refresh_data=call("refresh", "hash-1"),
+            new_votes=call("count", lambda: self.votes),
+            live=call("live", lambda: self.live),
+            next_name=call("name", "v2"),
+            write_configs=call("configs"),
+            estimate_training=call("estimate", lambda: self.price),
+            start_training=call("start"),
+            training_status=call("status", lambda: self.training),
+            evaluate=call("evaluate", lambda: self.evaluated),
+            gate=call("gate", lambda: self.gate),
+            go_live=call("go_live"),
+            write_audit=call("audit_sheet", Path("audit.csv")),
+            audit_done=call("audit_done", lambda: self.audited),
+            spent_this_month=lambda: self.spent,
+            record_spend=spend,
+        )
+
+
+def settings(spend=True, monthly=25.0):
+    return Settings(min_new_votes=200, monthly_usd=monthly, eval_usd=3.0, spend=spend)
+
+
+def test_too_few_new_votes_does_nothing(tmp_path):
+    world = World(votes=50)
+    state = advance(tmp_path / "state.json", world.steps(), settings())
+    assert state.stage == "idle"
+    assert "start" not in world.calls
+    assert "50 new votes" in state.log[-1]
+
+
+def test_without_spending_allowed_it_stops_before_anything_is_sent(tmp_path):
+    world = World()
+    state = advance(tmp_path / "state.json", world.steps(), settings(spend=False))
+    assert state.stage == "idle"
+    assert "estimate" not in world.calls
+    assert "spending allowed" in state.log[-1]
+
+
+def test_a_run_that_would_pass_the_budget_never_starts(tmp_path):
+    world = World(price=20.0, spent=5.0)
+    state = advance(tmp_path / "state.json", world.steps(), settings())
+    assert state.stage == "idle"
+    assert "start" not in world.calls
+    assert "$20.00 is left" in state.log[-1]
+
+
+def test_a_spent_month_waits_for_the_next(tmp_path):
+    world = World(spent=23.0)
+    state = advance(tmp_path / "state.json", world.steps(), settings())
+    assert "waiting for next month" in state.log[-1]
+    assert "estimate" not in world.calls
+
+
+def test_a_run_goes_from_votes_to_live_across_several_passes(tmp_path):
+    path = tmp_path / "state.json"
+    world = World()
+    state = advance(path, world.steps(), settings())
+    assert (state.stage, state.run, state.against) == ("training", "v2", "v1")
+    assert world.spends == [("v2", "training", 4.0)]
+    assert "still training" in state.log[-1]
+
+    state = advance(path, world.steps(), settings())
+    assert state.stage == "training"
+    assert world.calls.count("start") == 1
+
+    world.training = "completed"
+    state = advance(path, world.steps(), settings())
+    assert state.stage == "audit"
+    assert world.calls.index("evaluate") < world.calls.index("gate") < world.calls.index("go_live")
+    assert ("v2", "evaluation", 3.0) in world.spends
+    assert "audit sheet at audit.csv" in " ".join(state.log)
+
+    world.audited = True
+    world.votes = 0
+    state = advance(path, world.steps(), settings())
+    assert (state.stage, state.run) == ("idle", None)
+    assert CycleState.load(path).stage == "idle"
+
+
+def test_a_failed_gate_keeps_the_new_version_offline(tmp_path):
+    path = tmp_path / "state.json"
+    world = World(training="completed", gate="fail")
+    state = advance(path, world.steps(), settings())
+    assert state.stage == "idle"
+    assert "go_live" not in world.calls
+    assert "failed the gate" in " ".join(state.log)
+
+
+def test_evaluation_waits_for_spending_to_be_allowed(tmp_path):
+    path = tmp_path / "state.json"
+    world = World(training="completed")
+    advance(path, world.steps(), settings())
+    CycleState(stage="evaluating", run="v2").save(path)
+    world.calls.clear()
+    state = advance(path, world.steps(), settings(spend=False))
+    assert state.stage == "evaluating"
+    assert "evaluate" not in world.calls
+
+
+def test_the_ledger_counts_this_month_only(tmp_path):
+    from datetime import UTC, datetime
+
+    path = tmp_path / "ledger.jsonl"
+    ledger.record(path, "v1", "training", 4.0, datetime(2026, 11, 30, tzinfo=UTC))
+    ledger.record(path, "v2", "training", 5.0, datetime(2026, 12, 2, tzinfo=UTC))
+    ledger.record(path, "v2", "evaluation", 3.0, datetime(2026, 12, 3, tzinfo=UTC))
+    assert ledger.spent_in_month(path, datetime(2026, 12, 25, tzinfo=UTC)) == pytest.approx(8.0)
+    assert ledger.spent_in_month(tmp_path / "none.jsonl") == 0.0
+
+
+def test_the_written_configs_load_and_meet_the_live_version(tmp_path):
+    from flywheel.cycle import configs
+    from flywheel.cycle.config import CycleConfig
+    from flywheel.evals.config import EvalConfig
+    from flywheel.train.config import RunConfig
+
+    config = CycleConfig.from_toml(Path("configs/cycle.toml"))
+    assert config.training_from is None
+    paths = configs.write_all(tmp_path, config, "cycle-1", "a" * 64, "qwen3.5-9b-sft-teacher-1")
+    run = RunConfig.from_toml(paths.run)
+    assert run.gate.human_check == "after"
+    assert run.dataset == "a" * 64
+    main, guard = EvalConfig.from_toml(paths.eval), EvalConfig.from_toml(paths.guard)
+    assert guard.eval_set == run.gate.guard_set != main.eval_set
+    rival = next(m for m in main.models if m.role == "compare")
+    assert rival.weights == "run:qwen3.5-9b-sft-teacher-1"
+    assert main.rating.sentences == 50
+
+    first = configs.write_all(tmp_path / "first", config, "cycle-1", "a" * 64, None)
+    rival = next(m for m in EvalConfig.from_toml(first.eval).models if m.role == "compare")
+    assert rival.weights == "hf:Qwen/Qwen3.5-9B"
+
+    configs.write_all(tmp_path, config, "cycle-1", "a" * 64, "qwen3.5-9b-sft-teacher-1")
+    with pytest.raises(ValueError, match="other settings"):
+        configs.write_all(tmp_path, config, "cycle-1", "b" * 64, "qwen3.5-9b-sft-teacher-1")
+
+
+@pytest.mark.parametrize(
+    ("new", "old", "outcome"), [((5, 5), (3, 3), "pass"), ((2, 2), (5, 5), "fail")]
+)
+def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
+    tmp_path, monkeypatch, new, old, outcome
+):
+    from datetime import UTC, datetime
+
+    from typer.testing import CliRunner
+
+    from flywheel import cli
+    from flywheel.cycle import configs
+    from flywheel.cycle.config import CycleConfig
+    from flywheel.registry.store import Registry
+    from flywheel.schema import HumanRating, ModelRecord
+    from flywheel.storage import write_jsonl
+
+    data = tmp_path / "data"
+    registry = Registry(data / "registry" / "registry.sqlite")
+    for name in ("v1", "v2"):
+        registry.register(
+            ModelRecord(
+                id=name,
+                base_model="Qwen/Qwen3.5-9B",
+                method="sft",
+                dataset_hash="0" * 64,
+                run_config=f"{name}.toml",
+                run_config_hash="1" * 64,
+                provider="together",
+                cost_usd=4.0,
+                status="candidate",
+                created_at=datetime(2026, 12, 25, tzinfo=UTC),
+            )
+        )
+        registry.transition(name, "challenger", "passed the gate", {})
+    registry.close()
+    config = CycleConfig.from_toml(Path("configs/cycle.toml"))
+    configs.write_all(data / "cycle" / "configs", config, "v2", "a" * 64, "v1")
+
+    rows = []
+    for i in range(50):
+        for model, (adequacy, fluency) in (("flywheel/v2", new), ("flywheel/v1", old)):
+            rows.append(
+                HumanRating(
+                    segment_id=f"s{i}",
+                    model_id=model,
+                    rater_id="speaker-1",
+                    round="audit-v2",
+                    adequacy=adequacy,
+                    fluency=fluency,
+                )
+            )
+    write_jsonl(data / "ratings" / "audit-v2" / "ratings-speaker-1.jsonl", rows)
+    deployed: list[str] = []
+    monkeypatch.setattr(cli, "serve_deploy", lambda model, yes, data_dir: deployed.append(model))
+
+    result = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
+    assert result.exit_code == 0, result.output
+    registry = Registry(data / "registry" / "registry.sqlite")
+    live = registry.live()
+    registry.close()
+    if outcome == "pass":
+        assert "passed its audit" in result.output
+        assert live is not None and live.id == "v2"
+        assert deployed == []
+    else:
+        assert "v1 is live again" in result.output
+        assert live is not None and live.id == "v1"
+        assert deployed == ["v1"]
+    again = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
+    assert "already decided" in again.output

@@ -30,7 +30,12 @@ class GateConfig(Strict):
 
     min_judge_win_rate: float = Field(gt=0.5, le=1)
     guard_set: str = Field(min_length=1)
-    human_check: bool
+    human_check: bool | Literal["after"] = Field(
+        description=(
+            "true: a blind human round before release. after: release on the automated "
+            "checks, then audit a blind sample, and roll back if it fails. false: none."
+        )
+    )
 
 
 class RunConfig(Strict):

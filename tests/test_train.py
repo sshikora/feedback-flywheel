@@ -158,6 +158,7 @@ class FakeTogether:
         self.created = 0
         self.job_status = "running"
         self.uploads: list[bytes] = []
+        self.deleted: list[str] = []
 
     def client(self) -> Together:
         return Together("key", httpx.MockTransport(self.handle), wait=lambda _: None)
@@ -167,6 +168,9 @@ class FakeTogether:
         if path == "/v1/files/upload":
             self.uploads.append(request.content)
             return httpx.Response(200, json={"id": "file-1"})
+        if path == "/v1/files/file-1" and request.method == "DELETE":
+            self.deleted.append("file-1")
+            return httpx.Response(200, json={"id": "file-1", "deleted": True})
         if path == "/v1/files/file-1":
             report = (
                 {"valid": False, "error": "Line 1: bad"} if self.file_status != "COMPLETED" else {}
@@ -384,8 +388,14 @@ def test_start_status_and_download_register_a_candidate(tmp_path, monkeypatch):
     assert fake.created == 1
 
     assert "v1: running" in run("train", "status", "v1", "--data-dir", data)
+    assert fake.deleted == []
     fake.job_status = "completed"
-    assert "registered v1 as a candidate" in run("train", "status", "v1", "--data-dir", data)
+    finished = run("train", "status", "v1", "--data-dir", data)
+    assert "registered v1 as a candidate" in finished
+    assert "deleted the training file from Together" in finished
+    assert fake.deleted == ["file-1"]
+    run("train", "status", "v1", "--data-dir", data)
+    assert fake.deleted == ["file-1"]
     assert "v1  candidate  sft" in run("registry", "list", "--data-dir", data)
 
     assert "merged.tar.zst" in run("train", "download", "v1", "--data-dir", data)

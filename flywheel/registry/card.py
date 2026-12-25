@@ -50,7 +50,9 @@ def render_card(
         "- chrF++ must beat the version it replaces beyond the 95% interval.",
         f"- The judge must prefer it at least {config.gate.min_judge_win_rate:.0%} of the time.",
         f"- No regression on the guard set `{config.gate.guard_set}`.",
-        "- A blind human check must not find it worse."
+        "- A blind human audit after release must not find it worse, or it is rolled back."
+        if config.gate.human_check == "after"
+        else "- A blind human check must not find it worse."
         if config.gate.human_check
         else "- No human check for this run.",
         "",

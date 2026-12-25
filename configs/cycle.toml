@@ -1,0 +1,40 @@
+# flywheel cycle: when to train a new version, how much it may spend, and the gate
+# every new version must pass. See docs/decisions/0023.
+
+# When the app's privacy page began naming Together AI as the training provider, in
+# UTC. Only votes cast from then on may train. Left out until that page is live.
+# training_from = 2026-12-26T00:00:00Z
+
+[trigger]
+min_new_votes = 200          # votes cleared for training that the live version never saw
+target_language = "ceb"
+
+[budget]
+monthly_usd = 25.0           # everything the cycle spends in a calendar month, in UTC
+eval_usd = 3.0               # set aside per run for Modal, the judge and serving setup
+
+[run]
+name_prefix = "qwen3.5-9b-sft-cycle"
+description = "English to Cebuano translation, LoRA SFT on the curated pairs and the votes cleared for training when the run started."
+base_model = "Qwen/Qwen3.5-9B"
+base_weights = "hf:Qwen/Qwen3.5-9B"
+seed = 1
+max_cost_usd = 15.0          # Together's estimate above this refuses the run
+
+[run.hyperparameters]        # the same settings as qwen3.5-9b-sft-teacher-1
+epochs = 3
+learning_rate = 0.0001
+batch_size = 8
+lora_rank = 64
+lora_alpha = 128
+
+[run.gate]
+min_judge_win_rate = 0.55
+guard_set = "flores200-dev-en-ceb"
+human_check = "after"        # go live on the automated checks, then a blind audit can roll it back
+
+[evaluation]
+eval_set = "flores200-devtest-en-ceb"
+judge_sentences = 200
+audit_sentences = 50         # sentences in each audit sheet, both versions blind on each
+max_cost_usd = 2.0

@@ -57,6 +57,14 @@ class Together:
         )
         return str(response.json()["id"])
 
+    def delete_file(self, file_id: str) -> None:
+        """Delete an uploaded training file. A file that is already gone counts as deleted."""
+        try:
+            self._request("DELETE", f"/v1/files/{file_id}")
+        except TogetherError as err:
+            if "404" not in str(err) and "not found" not in str(err).lower():
+                raise
+
     def file_status(self, file_id: str) -> tuple[str, dict[str, Any]]:
         """The validation state, such as COMPLETED or INVALID_FORMAT, and its report."""
         body = self._request("GET", f"/v1/files/{file_id}").json()

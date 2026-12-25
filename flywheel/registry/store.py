@@ -2,8 +2,10 @@
 
 History is append-only. Status moves only along allowed transitions, and every
 move, including a hold that leaves the status unchanged, is written with its
-evidence. At most one model is live. When a new version goes live as challenger,
-the version it replaces is retired in the same transaction.
+evidence. The one exception is a rollback after a failed audit, which brings
+back the version a failed one replaced. At most one model is live. When a new
+version goes live as challenger, the version it replaces is retired in the same
+transaction.
 """
 
 import json
@@ -107,6 +109,34 @@ class Registry:
             self._set_status(record, to)
             self._log(model_id, record.status, to, reason, evidence)
         return self.get(model_id)
+
+    def rollback(self, model_id: str, reason: str, evidence: dict[str, Any]) -> ModelRecord | None:
+        """Retire the live version and bring back the one it replaced, in one transaction.
+
+        The only move back to an earlier status, used when the audit after release
+        fails. Returns the restored version, or None if this was the first one live.
+        """
+        record = self.get(model_id)
+        if record.status not in LIVE:
+            raise ValueError(f"{model_id} is {record.status}, not live")
+        replaced = next(
+            (
+                change.model_id
+                for change in reversed(self.history())
+                if change.reason == f"replaced by {model_id}"
+            ),
+            None,
+        )
+        restored = self.get(replaced) if replaced is not None else None
+        with self._transaction():
+            self._set_status(record, "retired")
+            self._log(model_id, record.status, "retired", reason, evidence)
+            if restored is not None:
+                self._set_status(restored, "challenger")
+                self._log(
+                    restored.id, "retired", "challenger", f"restored after {model_id}: {reason}", {}
+                )
+        return self.get(restored.id) if restored is not None else None
 
     def hold(self, model_id: str, reason: str, evidence: dict[str, Any]) -> None:
         """Record a decision that leaves the status as it is, such as a failed gate."""

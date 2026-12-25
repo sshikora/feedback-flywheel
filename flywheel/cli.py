@@ -18,6 +18,7 @@ import typer
 from flywheel.curate.config import CurationConfig
 from flywheel.curate.leakage import LeakageIndex, segment_texts
 from flywheel.curate.pipeline import curate as run_curation
+from flywheel.cycle.config import CycleConfig
 from flywheel.datasets import builders, snapshot
 from flywheel.datasets.config import DatasetConfig
 from flywheel.evals import hosted, rating, report
@@ -43,6 +44,7 @@ from flywheel.storage import append_jsonl, read_jsonl, write_json, write_jsonl
 from flywheel.text import normalize_text
 from flywheel.train import run as training
 from flywheel.train.config import RunConfig, config_hash
+from flywheel.train.together import TERMINAL as TERMINAL_STATUSES
 from flywheel.train.together import Together, TogetherError
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
@@ -278,7 +280,12 @@ def build_dpo(data_dir: DataDir = Path("data"), config: DatasetConfigOption = No
 
 
 def _build(kind: snapshot.Kind, data_dir: Path, config: Path | None) -> None:
-    settings = DatasetConfig.from_toml(config) if config else DatasetConfig()
+    _build_snapshot(kind, data_dir, DatasetConfig.from_toml(config) if config else DatasetConfig())
+
+
+def _build_snapshot(
+    kind: snapshot.Kind, data_dir: Path, settings: DatasetConfig
+) -> snapshot.Snapshot:
     path = data_dir / "curated" / "train.jsonl"
     if not path.exists():
         raise typer.BadParameter(f"{path} is missing. Run `flywheel curate` first.")
@@ -301,6 +308,7 @@ def _build(kind: snapshot.Kind, data_dir: Path, config: Path | None) -> None:
     )
     for reason, count in sorted(build.dropped.items()):
         typer.echo(f"dropped {count} ({reason})")
+    return result
 
 
 def _registry(data_dir: Path) -> Registry:
@@ -477,6 +485,12 @@ def train_status(name: str, data_dir: DataDir = Path("data")) -> None:
     with _training_errors():
         state = training.refresh(data_dir, name, _together())
     typer.echo(f"{name}: {state.status}")
+    if state.status in TERMINAL_STATUSES:
+        with _training_errors():
+            if not training.delete_training_file(data_dir, name, _together()).file_deleted:
+                typer.echo("the training file is still at Together", err=True)
+            else:
+                typer.echo("deleted the training file from Together")
     if state.status in ("error", "cancelled"):
         typer.echo("Together refunds failed jobs. Cancelled jobs bill completed steps only.")
     if state.status != "completed":
@@ -1255,6 +1269,232 @@ def serve_test(
         typer.echo(failure, err=True)
     typer.echo(json.dumps(summary, indent=2))
     typer.echo(f"wrote {results_path}")
+
+
+COMPARISONS_SOURCE = "ai-lang-translation"
+POSITION_CONFIG = Path("configs/eval.baseline.toml")
+
+
+def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_dir: Path) -> Any:
+    """The real work behind each stage of `flywheel cycle`."""
+    from flywheel.cycle import configs as cycle_configs
+    from flywheel.cycle import ledger
+    from flywheel.cycle.run import Steps, TrainStatus
+
+    root = data_dir / "cycle"
+    ledger_path = root / "ledger.jsonl"
+
+    def paths(name: str) -> cycle_configs.RunPaths:
+        return cycle_configs.RunPaths.under(root / "configs", name)
+
+    def refresh_data() -> str:
+        if comparisons_export is not None:
+            ingest_comparisons(comparisons_export, data_dir, settings.training_from)
+        curate(data_dir, None)
+        dataset = DatasetConfig(target_languages=[settings.trigger.target_language])
+        return _build_snapshot("sft", data_dir, dataset).digest
+
+    def votes_in(digest: str) -> int:
+        meta = _snapshot_manifest(data_dir, digest) or {}
+        return int(meta.get("counts", {}).get("sources", {}).get(COMPARISONS_SOURCE, 0))
+
+    def live() -> str | None:
+        registry = _registry(data_dir)
+        try:
+            record = registry.live()
+            return record.id if record else None
+        finally:
+            registry.close()
+
+    def new_votes(digest: str) -> int:
+        current = live()
+        if current is None:
+            return votes_in(digest)
+        registry = _registry(data_dir)
+        try:
+            seen = votes_in(registry.get(current).dataset_hash)
+        finally:
+            registry.close()
+        return votes_in(digest) - seen
+
+    def next_name() -> str:
+        registry = _registry(data_dir)
+        try:
+            taken = [m.id for m in registry.models() if m.id.startswith(settings.run.name_prefix)]
+        finally:
+            registry.close()
+        return f"{settings.run.name_prefix}-{len(taken) + 1}"
+
+    def write_configs(name: str, digest: str, against: str | None) -> None:
+        cycle_configs.write_all(root / "configs", settings, name, digest, against)
+
+    def estimate_training(name: str) -> float:
+        config = RunConfig.from_toml(paths(name).run)
+        with _training_errors():
+            state = training.prepare(
+                config, paths(name).run, data_dir, _together(), None, time.sleep
+            )
+        return float(state.estimate_usd or 0.0)
+
+    def start_training(name: str) -> None:
+        config = RunConfig.from_toml(paths(name).run)
+        with _training_errors():
+            training.submit(config, paths(name).run, data_dir, _together(), None)
+
+    def training_status(name: str) -> TrainStatus:
+        train_status(name, data_dir)
+        state = training.TrainingState.load(training.run_dir(data_dir, name) / "state.json")
+        if state.status == "completed":
+            return "completed"
+        return "failed" if state.status in TERMINAL_STATUSES else "running"
+
+    def evaluate(name: str) -> bool:
+        run = paths(name)
+        try:
+            for config in (run.eval, run.guard):
+                eval_translate(config, None, True, data_dir)
+            eval_judge(run.eval, True, data_dir)
+            for config in (run.eval, run.guard):
+                write_report(config, data_dir)
+        except typer.Exit:
+            return False
+        return True
+
+    def gate_step(name: str) -> "gate.Outcome":
+        run = paths(name)
+        promote(name, run.eval, run.guard, POSITION_CONFIG, data_dir)
+        registry = _registry(data_dir)
+        try:
+            status = registry.get(name).status
+            failed = any(c.reason.startswith(GATE_FAILED) for c in registry.history(name))
+        finally:
+            registry.close()
+        if status in LIVE_STATUSES:
+            return "pass"
+        return "fail" if failed else "waiting"
+
+    def write_audit(name: str) -> Path:
+        run = paths(name)
+        rival = next(m.id for m in EvalConfig.from_toml(run.eval).models if m.role == "compare")
+        round_name = f"audit-{name}"
+        rate_export(round_name, [run.eval], f"{cycle_configs.model_id(name)},{rival}", data_dir)
+        return data_dir / "ratings" / round_name / "sheet.csv"
+
+    def audit_done(name: str) -> bool:
+        registry = _registry(data_dir)
+        try:
+            return any(c.reason.startswith("audit ") for c in registry.history(name))
+        finally:
+            registry.close()
+
+    return Steps(
+        refresh_data=refresh_data,
+        new_votes=new_votes,
+        live=live,
+        next_name=next_name,
+        write_configs=write_configs,
+        estimate_training=estimate_training,
+        start_training=start_training,
+        training_status=training_status,
+        evaluate=evaluate,
+        gate=gate_step,
+        go_live=lambda name: serve_deploy(name, True, data_dir),
+        write_audit=write_audit,
+        audit_done=audit_done,
+        spent_this_month=lambda: ledger.spent_in_month(ledger_path),
+        record_spend=lambda run, kind, usd: ledger.record(ledger_path, run, kind, usd),
+    )
+
+
+@app.command()
+def cycle(
+    config: Annotated[Path, typer.Option(help="The cycle TOML file.")] = Path("configs/cycle.toml"),
+    comparisons_export: Annotated[
+        Path | None,
+        typer.Option("--comparisons", help="An export of the app's comparisons table to load."),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", help="Allow spending, inside the monthly budget in the config."),
+    ] = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Move the loop forward: new votes, a new version, the gate, live, the audit.
+
+    Safe to run on a schedule. Each run carries on from where the last one stopped,
+    and stops when it has to wait, such as for training or for the audit.
+    """
+    from flywheel.cycle.config import CycleConfig
+    from flywheel.cycle.run import Settings, advance
+
+    settings = CycleConfig.from_toml(config)
+    run_settings = Settings(
+        min_new_votes=settings.trigger.min_new_votes,
+        monthly_usd=settings.budget.monthly_usd,
+        eval_usd=settings.budget.eval_usd,
+        spend=yes,
+    )
+    state = advance(
+        data_dir / "cycle" / "state.json",
+        _cycle_steps(settings, comparisons_export, data_dir),
+        run_settings,
+    )
+    for message in run_settings.messages:
+        typer.echo(message)
+    typer.echo(f"stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
+
+
+audit_app = typer.Typer(no_args_is_help=True, help="The blind audit of a version after release.")
+app.add_typer(audit_app, name="audit")
+
+
+@audit_app.command("decide")
+def audit_decide(
+    model_id: str,
+    round_name: Annotated[
+        str | None, typer.Option("--round", help="Defaults to audit-<model>.")
+    ] = None,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Apply the gate's human rule to a scored audit. A failure rolls back to the last version."""
+    from flywheel.cycle import configs as cycle_configs
+
+    run = cycle_configs.RunPaths.under(data_dir / "cycle" / "configs", model_id)
+    settings = EvalConfig.from_toml(run.eval)
+    round_name = round_name or f"audit-{model_id}"
+    tested = cycle_configs.model_id(model_id)
+    rival = next(m.id for m in settings.models if m.role == "compare")
+    ratings = [r for r in _load_ratings(data_dir) if r.round == round_name]
+    check = gate.human_check(
+        ratings, tested, rival, settings.rating, settings.resamples, settings.seed, True
+    )
+    evidence = {"round": round_name, "check": check.as_json()}
+    registry = _registry(data_dir)
+    try:
+        if any(c.reason.startswith("audit ") for c in registry.history(model_id)):
+            raise typer.BadParameter(f"{model_id}'s audit is already decided")
+        if check.outcome == "waiting":
+            typer.echo(f"waiting: {check.measured}")
+            return
+        if check.outcome == "pass":
+            registry.hold(model_id, "audit passed", evidence)
+            typer.echo(f"{model_id} passed its audit and stays live")
+            return
+        restored = registry.rollback(model_id, "audit failed: human", evidence)
+    finally:
+        registry.close()
+    if restored is not None:
+        serve_deploy(restored.id, True, data_dir)
+        typer.echo(f"{model_id} failed its audit; {restored.id} is live again")
+        return
+    os.environ["FLYWHEEL_SERVE_MODE"] = "live"
+    from flywheel.serve import modal_app
+
+    modal_app.app_stop()
+    typer.echo(
+        f"{model_id} failed its audit and no earlier version exists. The endpoint is stopped; "
+        "set HOUSE_MODEL_ENABLED to false in the app."
+    )
 
 
 @app.command()

@@ -2,8 +2,12 @@
 
 An open source pipeline that turns human feedback on model output into better models, and proves each new model is better before it ships.
 
-```
-feedback events -> curation -> datasets -> fine-tune -> evaluate -> promote -> serve -> more feedback
+```mermaid
+flowchart LR
+    votes["App votes"] --> curate["Scrub and curate"] --> data["Hashed dataset"] --> train["Fine-tune"] --> evaluate["Evaluate blind"] --> gate{"Pre-registered gate"}
+    gate -- pass --> live["Live in the app"] --> votes
+    gate -- fail --> hold["Held, with evidence"]
+    live -- failed audit --> rollback["Roll back"]
 ```
 
 Translation is the first worked example, using English to Cebuano. [translate.moretosay.org](https://translate.moretosay.org) is the reference deployment: its compare-and-vote feature produces real human preference labels.
@@ -34,6 +38,16 @@ The trained model passed the full promotion gate and is the challenger ([0019](d
 
 The baseline behind this, with the native speaker's scores, is in [docs/writeups/m2-baseline.md](docs/writeups/m2-baseline.md).
 
+### How the loop runs now
+
+Since 2026-12-26 nothing waits on a person except the audit. The full picture, with diagrams, is in [docs/architecture.md](docs/architecture.md).
+
+1. **Every morning** a scheduled Modal job scans the app's DynamoDB table with a key that may only scan it. It scrubs and curates the votes, and builds a dataset named by its hash.
+2. **Votes decide when to train.** A run starts when 200 votes the live model never saw have cleared curation, and only if Together's price and the evaluation fit the month's $25. The run's config, including its gate, is written and hashed before training.
+3. **Evaluation and the gate.** Each new version is evaluated on Modal against the live one, judged blind, and gated on the thresholds set before it trained.
+4. **Release and audit.** A pass goes live in the app on the automated checks. A native speaker then scores a blind sheet against the version it replaced, and a failed audit rolls it back.
+5. **Every step is resumable.** A pass that finds training still running records that and stops, and the next pass carries on.
+
 ## Status
 
 | Stage | State |
@@ -49,9 +63,9 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Promotion gate | Built; the first model passed and is the challenger, see [0019](docs/decisions/0019-promotion-gate.md) |
 | Serving host and cold-start test | Tested: Modal with GPU snapshots; a cold answer takes about 30 to 40 s, so the app will show the model's card when it arrives, see [0020](docs/decisions/0020-cold-start-test.md) |
 | Live in the translation app | Live since 2026-12-25 in free English-to-Cebuano comparisons, see [0021](docs/decisions/0021-house-model-in-the-app.md) |
-| Automated loop: train when enough new votes arrive, within a budget | `flywheel cycle` built, with an audit after release and rollback, see [0023](docs/decisions/0023-automated-cycle.md); scheduling next |
+| Automated loop: train when enough new votes arrive, within a budget | Running daily on Modal since 2026-12-26, with an audit after release and rollback, see [0023](docs/decisions/0023-automated-cycle.md) and [0024](docs/decisions/0024-the-cycle-on-modal.md). It is waiting for the first 200 trainable votes. |
 
-The full design is in [PLAN.md](PLAN.md), and the reasoning behind major choices is in [docs/decisions](docs/decisions).
+The system as it runs is in [docs/architecture.md](docs/architecture.md), the full design in [PLAN.md](PLAN.md), and the reasoning behind major choices is in [docs/decisions](docs/decisions).
 
 ## Try it
 

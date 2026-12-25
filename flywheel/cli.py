@@ -980,7 +980,13 @@ SERVE_KEY = Path(".cache/serve-key")
 
 
 def _serve_key() -> str:
-    """The endpoint's key, kept out of the repo. Made once, and stored as a Modal secret."""
+    """The endpoint's key, kept out of the repo. Made once, and stored as a Modal secret.
+
+    On Modal the scheduled cycle has the key from that secret, and must never make
+    a new one, which would lock the app out.
+    """
+    if os.environ.get("VLLM_API_KEY"):
+        return os.environ["VLLM_API_KEY"]
     if SERVE_KEY.exists():
         return SERVE_KEY.read_text().strip()
     import secrets
@@ -1444,6 +1450,35 @@ def cycle(
     typer.echo(f"stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
 
 
+@app.command()
+def status(
+    config: Annotated[Path, typer.Option(help="The cycle TOML file.")] = Path("configs/cycle.toml"),
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Where the loop stands: the live version, the stage, this month's spending, the log."""
+    from flywheel.cycle import ledger
+    from flywheel.cycle.run import CycleState
+
+    settings = CycleConfig.from_toml(config)
+    state = CycleState.load(data_dir / "cycle" / "state.json")
+    registry = _registry(data_dir)
+    try:
+        live = registry.live()
+    finally:
+        registry.close()
+    spent = ledger.spent_in_month(data_dir / "cycle" / "ledger.jsonl")
+    typer.echo(f"live: {live.id if live else 'none'}")
+    typer.echo(f"stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
+    typer.echo(f"spent this month: ${spent:.2f} of ${settings.budget.monthly_usd:.2f}")
+    if state.stage == "audit" and state.run:
+        typer.echo(
+            f"waiting for the audit of {state.run}: "
+            f"`flywheel remote sheet {state.run}` fetches the sheet for the speaker"
+        )
+    for line in state.log[-10:]:
+        typer.echo(f"  {line}")
+
+
 audit_app = typer.Typer(no_args_is_help=True, help="The blind audit of a version after release.")
 app.add_typer(audit_app, name="audit")
 
@@ -1494,6 +1529,125 @@ def audit_decide(
     typer.echo(
         f"{model_id} failed its audit and no earlier version exists. The endpoint is stopped; "
         "set HOUSE_MODEL_ENABLED to false in the app."
+    )
+
+
+remote_app = typer.Typer(
+    no_args_is_help=True,
+    help="The cycle on Modal: its schedule, its data volume, its status and audits.",
+)
+app.add_typer(remote_app, name="remote")
+
+# Downloaded weights stay here; Modal has its own copies. The archive is old PRs.
+SEED_SKIP_DIRS = {"archive"}
+SEED_SKIP_SUFFIXES = (".tar.zst",)
+
+
+def seed_files(data_dir: Path) -> list[Path]:
+    """The files of a data directory that the cycle needs on Modal."""
+    return sorted(
+        path
+        for path in data_dir.rglob("*")
+        if path.is_file()
+        and path.relative_to(data_dir).parts[0] not in SEED_SKIP_DIRS
+        and not path.name.endswith(SEED_SKIP_SUFFIXES)
+        and path.name != ".DS_Store"
+    )
+
+
+def _remote(name: str) -> Any:
+    import modal
+
+    from flywheel.cycle import modal_job
+
+    return modal.Function.from_name(modal_job.APP_NAME, name)
+
+
+@remote_app.command("deploy")
+def remote_deploy() -> None:
+    """Deploy the daily cycle. Run from the repository root."""
+    if not Path("pyproject.toml").exists():
+        raise typer.BadParameter("run this from the repository root")
+    from flywheel.cycle import modal_job
+
+    modal_job.app.deploy()
+    typer.echo(f"deployed {modal_job.APP_NAME}; it runs at {modal_job.SCHEDULE} (cron, UTC)")
+
+
+@remote_app.command("seed")
+def remote_seed(
+    yes: Annotated[bool, typer.Option("--yes")] = False, data_dir: DataDir = Path("data")
+) -> None:
+    """Copy this data directory to the Modal volume, once, before the first scheduled run."""
+    import modal
+
+    from flywheel.cycle import modal_job
+
+    files = seed_files(data_dir)
+    size = sum(path.stat().st_size for path in files)
+    typer.echo(f"{len(files)} files, {size / 1e6:.1f} MB, to the {modal_job.VOLUME_NAME} volume")
+    volume = modal.Volume.from_name(modal_job.VOLUME_NAME, create_if_missing=True)
+    try:
+        if volume.listdir("/registry"):
+            raise typer.BadParameter("the volume already holds a registry; it is not seeded twice")
+    except modal.exception.NotFoundError:
+        pass
+    if not yes:
+        typer.echo("Nothing was copied. Pass --yes to copy.")
+        return
+    with volume.batch_upload() as batch:
+        for path in files:
+            batch.put_file(path, "/" + path.relative_to(data_dir).as_posix())
+    typer.echo("copied. From now on the volume is the cycle's data; this directory is a copy.")
+
+
+@remote_app.command("run")
+def remote_run(
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Allow spending, inside the monthly budget.")
+    ] = False,
+) -> None:
+    """Run a pass of the cycle on Modal now, as the schedule would."""
+    typer.echo(_remote("work").remote("cycle", spend=yes), nl=False)
+
+
+@remote_app.command("status")
+def remote_status() -> None:
+    """Where the loop on Modal stands."""
+    typer.echo(_remote("status").remote(), nl=False)
+
+
+@remote_app.command("sheet")
+def remote_sheet(model_id: str, data_dir: DataDir = Path("data")) -> None:
+    """Fetch a version's blind audit sheet for the speaker. Its key stays on Modal."""
+    import modal
+
+    from flywheel.cycle import modal_job
+
+    volume = modal.Volume.from_name(modal_job.VOLUME_NAME)
+    round_name = f"audit-{model_id}"
+    try:
+        content = b"".join(volume.read_file(f"ratings/{round_name}/sheet.csv"))
+    except modal.exception.NotFoundError:
+        raise typer.BadParameter(f"no audit sheet for {model_id} yet") from None
+    destination = data_dir / "ratings" / round_name / "sheet.csv"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(content)
+    typer.echo(f"wrote {destination}. Never commit it.")
+
+
+@remote_app.command("audit")
+def remote_audit(
+    model_id: str,
+    scored: Path,
+    rater: Annotated[str, typer.Option(help="A pseudonymous id. Never a name or email.")] = (
+        "speaker-1"
+    ),
+) -> None:
+    """Send a scored audit sheet to Modal and decide: keep the version, or roll back."""
+    typer.echo(
+        _remote("work").remote("audit", model=model_id, sheet=scored.read_bytes(), rater=rater),
+        nl=False,
     )
 
 

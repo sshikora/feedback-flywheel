@@ -17,6 +17,10 @@ dependencies = [
     "typer>=0.12,<1",
 ]
 
+[project.optional-dependencies]
+# The scheduled cycle on Modal scans the app's comparisons table.
+cycle = ["boto3>=1.35,<2"]
+
 [project.scripts]
 flywheel = "flywheel.cli:app"
 
@@ -54,5 +58,5 @@ files = ["flywheel"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["sacrebleu.*", "vllm.*", "huggingface_hub.*"]
+module = ["sacrebleu.*", "vllm.*", "huggingface_hub.*", "boto3.*"]
 ignore_missing_imports = true

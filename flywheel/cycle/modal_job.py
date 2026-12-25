@@ -1,0 +1,150 @@
+"""Run the cycle on Modal once a day, with its data on a private Modal volume.
+
+The volume holds what `data/` holds on a laptop: events, snapshots, the registry,
+runs, ratings and the cycle's state and ledger, but not downloaded weights. Each
+day the job scans the app's comparisons table for new votes, then runs
+`flywheel cycle --yes`, which spends only inside the monthly budget. The raw scan
+stays on the container's own disk and is deleted once the importer has scrubbed
+it, so only scrubbed events reach the volume.
+
+Work that changes the data runs in one function that never has more than one
+container, so the daily run and an audit can't write at the same time. Status
+only reads.
+
+The keys come from three Modal secrets: `flywheel-cycle` (Together and the judge),
+`flywheel-reader` (an AWS key that may only scan the comparisons table) and
+`flywheel-serve` (the live endpoint's key). Starting evaluations and deploying the
+live endpoint use the job's own Modal identity, so no Modal token is stored.
+
+Deploy it from the repository root with `flywheel remote deploy`.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import modal
+
+APP_NAME = "flywheel-cycle"
+VOLUME_NAME = "flywheel-data"
+ROOT = Path("/app")
+DATA = ROOT / "data"
+SCHEDULE = "0 6 * * *"  # 06:00 UTC each day, 14:00 in the Philippines
+# A pass that evaluates waits for two GPU calls, each capped at 30 minutes, then
+# the judge. A pass with nothing to do takes a minute or two.
+TIMEOUT_SECONDS = 4 * 3600
+SOURCE = "/root"  # where Modal puts the flywheel package
+
+volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_sync(extras=["cycle"])
+    .add_local_dir("configs", str(ROOT / "configs"))
+    .add_local_python_source("flywheel")
+)
+secrets = [
+    modal.Secret.from_name(
+        "flywheel-cycle", required_keys=["TOGETHER_API_KEY", "ANTHROPIC_API_KEY"]
+    ),
+    modal.Secret.from_name(
+        "flywheel-reader",
+        required_keys=[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+            "COMPARISONS_TABLE",
+        ],
+    ),
+    modal.Secret.from_name("flywheel-serve", required_keys=["VLLM_API_KEY"]),
+]
+app = modal.App(APP_NAME)
+
+
+def _flywheel(*args: str) -> str:
+    """Run one flywheel command against the volume, and return what it printed."""
+    done = subprocess.run(
+        [sys.executable, "-m", "flywheel.cli", *args],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": SOURCE},
+        capture_output=True,
+        text=True,
+    )
+    output = done.stdout + done.stderr
+    print(output, end="")
+    if done.returncode != 0:
+        raise RuntimeError(f"flywheel {args[0]} exited with {done.returncode}")
+    return output
+
+
+def _scan(path: Path) -> None:
+    import boto3
+
+    from flywheel.cycle.config import CycleConfig
+    from flywheel.cycle.scan import scan_votes, write_scan
+
+    target = CycleConfig.from_toml(ROOT / "configs" / "cycle.toml").trigger.target_language
+    client = boto3.client("dynamodb", region_name=os.environ["AWS_REGION"])
+    items = scan_votes(client, os.environ["COMPARISONS_TABLE"], target)
+    write_scan(path, items)
+    print(f"scanned {len(items)} voted comparisons into {target}")
+
+
+def _cycle(spend: bool) -> str:
+    with tempfile.TemporaryDirectory() as scratch:
+        export = Path(scratch) / "comparisons.json"
+        _scan(export)
+        return _flywheel("cycle", "--comparisons", str(export), *(["--yes"] if spend else []))
+
+
+def _audit(model: str, sheet: bytes, rater: str) -> str:
+    with tempfile.TemporaryDirectory() as scratch:
+        scored = Path(scratch) / "scored.csv"
+        scored.write_bytes(sheet)
+        round_name = f"audit-{model}"
+        config = f"data/cycle/configs/eval.{model}.toml"
+        imported = _flywheel(
+            "rate", "import", str(scored), "--round", round_name, "--rater", rater,
+            "--config", config,
+        )  # fmt: skip
+    return imported + _flywheel("audit", "decide", model)
+
+
+@app.function(
+    image=image,
+    volumes={str(DATA): volume},
+    secrets=secrets,
+    timeout=TIMEOUT_SECONDS,
+    max_containers=1,
+    cpu=1.0,
+    memory=2048,
+)
+def work(
+    task: str, spend: bool = False, model: str = "", sheet: bytes = b"", rater: str = ""
+) -> str:
+    """Change the data: a pass of the cycle, or a scored audit. One at a time."""
+    volume.reload()
+    try:
+        if task == "cycle":
+            return _cycle(spend)
+        if task == "audit":
+            return _audit(model, sheet, rater)
+        raise ValueError(f"unknown task {task}")
+    finally:
+        volume.commit()
+
+
+@app.function(
+    image=image, secrets=secrets, timeout=TIMEOUT_SECONDS + 600, schedule=modal.Cron(SCHEDULE)
+)
+def daily() -> None:
+    """The scheduled pass, with spending allowed inside the budget."""
+    work.remote("cycle", spend=True)
+
+
+@app.function(image=image, volumes={str(DATA): volume}, timeout=300)
+def status() -> str:
+    """Where the loop stands. Reads only."""
+    volume.reload()
+    return _flywheel("status")

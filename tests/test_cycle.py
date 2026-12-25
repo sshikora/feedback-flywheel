@@ -146,13 +146,15 @@ def test_the_ledger_counts_this_month_only(tmp_path):
 
 
 def test_the_written_configs_load_and_meet_the_live_version(tmp_path):
+    from datetime import UTC, datetime
+
     from flywheel.cycle import configs
     from flywheel.cycle.config import CycleConfig
     from flywheel.evals.config import EvalConfig
     from flywheel.train.config import RunConfig
 
     config = CycleConfig.from_toml(Path("configs/cycle.toml"))
-    assert config.training_from is None
+    assert config.training_from == datetime(2026, 12, 25, 7, 3, tzinfo=UTC)
     paths = configs.write_all(tmp_path, config, "cycle-1", "a" * 64, "qwen3.5-9b-sft-teacher-1")
     run = RunConfig.from_toml(paths.run)
     assert run.gate.human_check == "after"

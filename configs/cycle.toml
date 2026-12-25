@@ -2,8 +2,9 @@
 # every new version must pass. See docs/decisions/0023.
 
 # When the app's privacy page began naming Together AI as the training provider, in
-# UTC. Only votes cast from then on may train. Left out until that page is live.
-# training_from = 2026-12-26T00:00:00Z
+# UTC: the deploy of ai-translation-app PR #39 finished at 07:02:11. Only votes cast
+# from then on may train.
+training_from = 2026-12-25T07:03:00Z
 
 [trigger]
 min_new_votes = 200          # votes cleared for training that the live version never saw

@@ -123,6 +123,27 @@ def test_one_model_is_live_and_a_new_challenger_retires_it(registry):
     assert registry.history("v1")[-1].reason == "replaced by v2"
 
 
+def test_a_failed_audit_rolls_back_to_the_version_it_replaced(registry):
+    registry.register(record("v1"))
+    registry.transition("v1", "challenger", "passed the gate", {})
+    registry.register(record("v2"))
+    registry.transition("v2", "challenger", "passed the gate", {})
+    restored = registry.rollback("v2", "audit failed: human", {"round": "a1"})
+    assert restored is not None and restored.id == "v1"
+    assert registry.live().id == "v1"
+    assert registry.get("v2").status == "retired"
+    assert registry.history("v1")[-1].reason == "restored after v2: audit failed: human"
+    with pytest.raises(ValueError, match="not live"):
+        registry.rollback("v2", "again", {})
+
+
+def test_rolling_back_the_first_live_version_leaves_none(registry):
+    registry.register(record("v1"))
+    registry.transition("v1", "challenger", "passed the gate", {})
+    assert registry.rollback("v1", "audit failed: human", {}) is None
+    assert registry.live() is None
+
+
 def test_details_can_be_filled_in_but_status_cannot(registry):
     registry.register(record())
     updated = registry.update("v1", eval_report="data/runs/v1/report.json", cost_usd=5.1)

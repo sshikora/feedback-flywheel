@@ -112,10 +112,17 @@ def human_check(
     settings: RatingSettings,
     resamples: int,
     seed: str,
-    required: bool,
+    required: bool | Literal["after"],
+    sentences: int | None = None,
 ) -> Check:
-    """Paired by sentence, from rounds that scored both models blind, side by side."""
+    """Paired by sentence, from rounds that scored both models blind, side by side.
+
+    With `required` set to "after", the gate skips this check and the same rule is
+    applied later to the audit round, through `flywheel audit decide`.
+    """
     rule = "adequacy and fluency not lower beyond the 95% interval, in one blind round"
+    if required == "after":
+        return Check("human", "audited after release, with the same rule", "skipped", {})
     if not required:
         return Check("human", "not required by this run config", "skipped", {})
     trusted = [r for r in trusted_ratings(ratings, settings.min_check_pass) if r.check is None]
@@ -130,7 +137,7 @@ def human_check(
         {segment for model, segment in scores if model == tested}
         & {segment for model, segment in scores if model == against}
     )
-    needed = int(np.ceil(settings.sentences * MIN_HUMAN_SHARE))
+    needed = int(np.ceil((sentences or settings.sentences) * MIN_HUMAN_SHARE))
     measured: dict[str, Any] = {"rounds": sorted(rounds), "sentences": len(shared)}
     if len(shared) < needed:
         measured["needed"] = needed

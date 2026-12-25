@@ -49,7 +49,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 | Promotion gate | Built; the first model passed and is the challenger, see [0019](docs/decisions/0019-promotion-gate.md) |
 | Serving host and cold-start test | Tested: Modal with GPU snapshots; a cold answer takes about 30 to 40 s, so the app will show the model's card when it arrives, see [0020](docs/decisions/0020-cold-start-test.md) |
 | Live in the translation app | Live since 2026-12-25 in free English-to-Cebuano comparisons, see [0021](docs/decisions/0021-house-model-in-the-app.md) |
-| Automated loop: train when enough new votes arrive, within a budget | Planned (M6) |
+| Automated loop: train when enough new votes arrive, within a budget | `flywheel cycle` built, with an audit after release and rollback, see [0023](docs/decisions/0023-automated-cycle.md); scheduling next |
 
 The full design is in [PLAN.md](PLAN.md), and the reasoning behind major choices is in [docs/decisions](docs/decisions).
 
@@ -104,6 +104,16 @@ uv run flywheel promote <name> --eval configs/eval.<name>.toml --guard configs/g
 ```
 
 A pass makes the model the challenger, and a fail holds it as a candidate. Both are written to the registry with their evidence. While a check has no results yet, nothing is recorded. The challenger report is written to `data/gates/`.
+
+### Run the loop
+
+```sh
+uv run flywheel cycle --comparisons <export.json>         # reports what it would do, spends nothing
+uv run flywheel cycle --comparisons <export.json> --yes   # trains, evaluates and goes live, inside the budget
+uv run flywheel audit decide <name>                        # after the audit sheet comes back scored
+```
+
+[configs/cycle.toml](configs/cycle.toml) sets how many new votes start a run and the monthly budget. It also holds the template for each run's config, which is written and hashed before training. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.
 
 ## How curation protects the evaluation
 

@@ -40,7 +40,7 @@ The baseline behind this, with the native speaker's scores, is in [docs/writeups
 
 ### How the loop runs now
 
-Since 2026-12-26 nothing waits on a person except the audit. The full picture, with diagrams, is in [docs/architecture.md](docs/architecture.md).
+Since 2026-12-26 nothing waits on a person except the audit. The full picture, with diagrams, is in [docs/architecture.md](docs/architecture.md). How the model went live, how the loop is kept from spending money or using data it shouldn't, and what I would do differently are in [docs/writeups/m6-running-the-loop.md](docs/writeups/m6-running-the-loop.md).
 
 1. **Every morning** a scheduled Modal job scans the app's DynamoDB table with a key that may only scan it. It scrubs and curates the votes, and builds a dataset named by its hash.
 2. **Votes decide when to train.** A run starts when 200 votes the live model never saw have cleared curation, and only if Together's price and the evaluation fit the month's $25. The run's config, including its gate, is written and hashed before training.

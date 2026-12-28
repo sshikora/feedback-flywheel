@@ -1,4 +1,4 @@
-"""Read the app's voted comparisons into one language straight from DynamoDB.
+"""Read the app's voted comparisons into the live languages straight from DynamoDB.
 
 The scheduled cycle runs this with an AWS key that may only scan the comparisons
 table. The filter keeps unvoted comparisons and other languages out of the
@@ -20,13 +20,16 @@ class DynamoClient(Protocol):
     def get_paginator(self, operation_name: str) -> Paginator: ...
 
 
-def scan_votes(client: DynamoClient, table: str, target_language: str) -> list[dict[str, Any]]:
-    """Every voted comparison into `target_language`, as DynamoDB attribute values."""
+def scan_votes(client: DynamoClient, table: str, targets: list[str]) -> list[dict[str, Any]]:
+    """Every voted comparison into one of `targets`, as DynamoDB attribute values."""
+    if not targets:
+        return []
+    names = {f":target{index}": {"S": code} for index, code in enumerate(sorted(targets))}
     pages = client.get_paginator("scan").paginate(
         TableName=table,
-        FilterExpression="attribute_exists(#vote) AND #target = :target",
+        FilterExpression=f"attribute_exists(#vote) AND #target IN ({', '.join(names)})",
         ExpressionAttributeNames={"#vote": "vote", "#target": "targetLanguage"},
-        ExpressionAttributeValues={":target": {"S": target_language}},
+        ExpressionAttributeValues=names,
     )
     return [item for page in pages for item in page.get("Items", [])]
 

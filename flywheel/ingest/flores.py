@@ -11,15 +11,13 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
+from flywheel import languages
 from flywheel.schema import EvalSegment
 
 FLORES_URL = "https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz"
 FLORES_SHA256 = "b8b0b76783024b85797e5cc75064eb83fc5288b41e9654dabc7be6ae944011f6"
 ARCHIVE_NAME = "flores200_dataset.tar.gz"
 SPLITS = ("dev", "devtest")
-
-# App language codes to FLORES codes. Add a line to support another language.
-FLORES_CODES = {"en": "eng_Latn", "ceb": "ceb_Latn"}
 
 
 def fetch_archive(cache_dir: Path) -> Path:
@@ -40,16 +38,21 @@ def _verify(archive: Path) -> None:
         raise ValueError(f"{archive} has sha256 {digest}, expected {FLORES_SHA256}")
 
 
+def _flores_code(code: str) -> str:
+    try:
+        return languages.get(code).flores
+    except KeyError as err:
+        raise ValueError(str(err)) from None
+
+
 def load_segments(archive: Path, src: str, tgt: str, split: str) -> list[EvalSegment]:
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}, expected one of {SPLITS}")
-    for code in (src, tgt):
-        if code not in FLORES_CODES:
-            raise ValueError(f"no FLORES code for {code!r}, add it to FLORES_CODES")
+    codes = _flores_code(src), _flores_code(tgt)
 
     with tarfile.open(archive, "r:gz") as tar:
-        sources = _read_lines(tar, FLORES_CODES[src], split)
-        references = _read_lines(tar, FLORES_CODES[tgt], split)
+        sources = _read_lines(tar, codes[0], split)
+        references = _read_lines(tar, codes[1], split)
     if len(sources) != len(references):
         raise ValueError(f"misaligned {split}: {len(sources)} vs {len(references)} lines")
 
@@ -65,6 +68,14 @@ def load_segments(archive: Path, src: str, tgt: str, split: str) -> list[EvalSeg
         )
         for index, (source, reference) in enumerate(zip(sources, references, strict=True))
     ]
+
+
+def load_texts(archive: Path, lang: str, split: str) -> list[str]:
+    """One language's side of a split, such as the English every target shares."""
+    if split not in SPLITS:
+        raise ValueError(f"unknown split {split!r}, expected one of {SPLITS}")
+    with tarfile.open(archive, "r:gz") as tar:
+        return _read_lines(tar, _flores_code(lang), split)
 
 
 def _read_lines(tar: tarfile.TarFile, code: str, split: str) -> list[str]:

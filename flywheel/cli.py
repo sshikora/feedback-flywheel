@@ -5,7 +5,7 @@ import json
 import os
 import statistics
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,10 +15,11 @@ import anthropic
 import httpx
 import typer
 
+from flywheel import languages, layout
 from flywheel.curate.config import CurationConfig
-from flywheel.curate.leakage import LeakageIndex, segment_texts
+from flywheel.curate.leakage import LeakageIndex
 from flywheel.curate.pipeline import curate as run_curation
-from flywheel.cycle.config import CycleConfig
+from flywheel.cycle.config import CycleConfig, LanguagePlan
 from flywheel.datasets import builders, snapshot
 from flywheel.datasets.config import DatasetConfig
 from flywheel.evals import hosted, rating, report
@@ -28,7 +29,7 @@ from flywheel.evals.config import EvalConfig, ModelSpec
 from flywheel.ingest import comparisons, flores, jsonl, opus, sources, teacher
 from flywheel.promote import gate
 from flywheel.registry.card import render_card as render_model_card
-from flywheel.registry.store import Registry
+from flywheel.registry.store import NeedsMigration, Registry
 from flywheel.schema import (
     CuratedEvent,
     EvalSegment,
@@ -72,9 +73,13 @@ Confirm = Annotated[
 ]
 
 
-def _store_events(events: list[FeedbackEvent], name: str, data_dir: Path) -> None:
+def _store_events(
+    events: list[FeedbackEvent], name: str, data_dir: Path, language: str | None = None
+) -> None:
+    """Under events/, or under the language's own folder for an import into one language."""
     scrubbed = scrub_events(events)
-    write_jsonl(data_dir / "events" / f"{name}.jsonl", scrubbed.events)
+    folder = layout.events_dir(data_dir, language) if language else data_dir / "events"
+    write_jsonl(folder / f"{name}.jsonl", scrubbed.events)
     typer.echo(
         f"stored {len(scrubbed.events)} events "
         f"({scrubbed.redacted} redacted, {scrubbed.dropped_for_secrets} dropped for secrets)"
@@ -94,14 +99,28 @@ def ingest_comparisons(
     training_from: Annotated[
         datetime | None,
         typer.Option(
-            help="When the privacy page began naming the training provider, in UTC. "
-            "Only votes from then on may train. Without it, none may."
+            help="One time, in UTC, for every language in the export, in place of each "
+            "language's own `training_from` in configs/languages. Only votes from then on "
+            "may train. A language with neither has none cleared."
         ),
     ] = None,
 ) -> None:
     """Import an export of the translation app's comparisons table."""
     if training_from is not None and training_from.tzinfo is None:
         training_from = training_from.replace(tzinfo=UTC)
+    _import_comparisons(path, data_dir, training_from or _training_from())
+
+
+def _training_from() -> dict[str, datetime]:
+    """When each target language's votes may start to train, from configs/languages."""
+    return {
+        language.code: language.settings.training_from
+        for language in languages.load().targets()
+        if language.settings.training_from
+    }
+
+
+def _import_comparisons(path: Path, data_dir: Path, training_from: Any) -> None:
     result = comparisons.load_comparisons(path, training_from)
     for reason, count in sorted(result.skipped.items()):
         typer.echo(f"skipped {count} ({reason})")
@@ -110,37 +129,63 @@ def ingest_comparisons(
     _store_events(result.events, "comparisons", data_dir)
 
 
+LanguageArgument = Annotated[
+    str, typer.Argument(help="A target language's code, with a file in configs/languages.")
+]
+
+
+def _target(code: str) -> languages.Language:
+    try:
+        return languages.load().target(code)
+    except (KeyError, ValueError) as err:
+        raise typer.BadParameter(str(err).strip("'\"")) from None
+
+
+def _first() -> str:
+    return languages.load().first().code
+
+
+def _require_migrated(data_dir: Path) -> None:
+    try:
+        layout.require_migrated(data_dir, _first())
+    except layout.NeedsMigration as err:
+        raise typer.BadParameter(str(err)) from None
+
+
 @ingest_app.command("flores")
 def ingest_flores(
-    src: str = "en",
-    tgt: str = "ceb",
+    tgt: LanguageArgument,
     split: str = "devtest",
     data_dir: DataDir = Path("data"),
     cache_dir: Annotated[Path, typer.Option(help="Where the download is kept.")] = Path(".cache"),
 ) -> None:
-    """Download FLORES-200 and store one split as an eval set."""
+    """Download FLORES-200 and store one split into a language as an eval set."""
+    language = _target(tgt)
+    src = language.source or ""
     segments = flores.load_segments(flores.fetch_archive(cache_dir), src, tgt, split)
-    write_jsonl(data_dir / "eval" / f"flores200-{split}-{src}-{tgt}.jsonl", segments)
-    typer.echo(f"stored {len(segments)} {split} segments for {src}-{tgt}")
+    write_jsonl(data_dir / "eval" / f"{language.eval_set(split)}.jsonl", segments)
+    typer.echo(f"stored {len(segments)} {split} segments for {language.pair}")
 
 
 @ingest_app.command("opus")
 def ingest_opus(
-    corpus: Annotated[str, typer.Argument(help=f"One of: {', '.join(opus.CORPORA)}.")],
-    src: str = "en",
-    tgt: str = "ceb",
+    corpus: Annotated[str, typer.Argument(help="A corpus pinned in the language's file.")],
+    tgt: LanguageArgument,
     data_dir: DataDir = Path("data"),
     cache_dir: Annotated[Path, typer.Option(help="Where the download is kept.")] = Path(".cache"),
 ) -> None:
     """Download a human-translated OPUS corpus and store its pairs as training events."""
-    if corpus not in opus.CORPORA:
-        raise typer.BadParameter(f"unknown corpus {corpus!r}, expected one of {list(opus.CORPORA)}")
-    result = opus.load_events(opus.fetch_archive(corpus, cache_dir), corpus, src, tgt)
+    _target(tgt)
+    _require_migrated(data_dir)
+    try:
+        spec = opus.corpus(corpus, tgt)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from None
+    result = opus.load_events(opus.fetch_archive(corpus, tgt, cache_dir), corpus, tgt)
     for reason, count in sorted(result.skipped.items()):
         typer.echo(f"skipped {count} ({reason})")
-    spec = opus.CORPORA[corpus]
     typer.echo(f"{spec.opus_name} {spec.version}, {spec.license}. {spec.attribution}")
-    _store_events(result.events, opus.source_name(corpus), data_dir)
+    _store_events(result.events, opus.source_name(corpus), data_dir, tgt)
 
 
 @ingest_app.command("source")
@@ -157,10 +202,14 @@ def ingest_source(
             f"unknown source {name!r}, expected one of {list(sources.SOURCES)}"
         )
     archive = flores.fetch_archive(cache_dir)
-    segments = [
-        segment
+    used = {language.source or "" for language in languages.load().targets()}
+    if len(used) != 1:
+        raise typer.BadParameter(f"source text is in one language; the targets use {used}")
+    (source_language,) = used
+    texts = [
+        text
         for split in flores.SPLITS
-        for segment in flores.load_segments(archive, "en", "ceb", split)
+        for text in flores.load_texts(archive, source_language, split)
     ]
     titles = [t for url in flores.source_urls(archive) if (t := sources.wikinews_title(url))]
     result = sources.load(
@@ -168,7 +217,7 @@ def ingest_source(
         sources.fetch_archive(name, cache_dir),
         size,
         seed,
-        LeakageIndex(segment_texts(segments), CurationConfig().near_dup_threshold),
+        LeakageIndex(texts, CurationConfig().near_dup_threshold),
         exclude_documents=titles,
     )
     for reason, count in sorted(result.skipped.items()):
@@ -182,25 +231,28 @@ def ingest_source(
 @ingest_app.command("teacher")
 def ingest_teacher(
     name: Annotated[str, typer.Argument(help=f"One of: {', '.join(sources.SOURCES)}.")],
+    tgt: LanguageArgument,
     max_cost_usd: Annotated[float, typer.Option(min=0, help="Stop spending past this.")] = 1.0,
     yes: Confirm = False,
     data_dir: DataDir = Path("data"),
 ) -> None:
-    """Translate stored source text with the teacher, and store it as synthetic events."""
+    """Translate stored source text into a language with the teacher, as synthetic events."""
+    _target(tgt)
+    _require_migrated(data_dir)
     source_path = data_dir / "sources" / f"{name}.jsonl"
     if not source_path.exists():
         raise typer.BadParameter(f"{source_path} is missing. Run `flywheel ingest source {name}`.")
     human = {
         normalize_text(event.input.text)
-        for path in sorted((data_dir / "events").glob("*.jsonl"))
+        for path in layout.event_files(data_dir)
         for event in read_jsonl(path, FeedbackEvent)
-        if event.origin == "human"
+        if event.origin == "human" and event.input.tgt_lang == tgt
     }
     loaded = read_jsonl(source_path, SourceText)
     texts = [text for text in loaded if normalize_text(text.text) not in human]
     if len(texts) < len(loaded):
         typer.echo(f"skipped {len(loaded) - len(texts)} (already has a human translation)")
-    path = data_dir / "teacher" / f"{name}.jsonl"
+    path = layout.teacher_path(data_dir, tgt, name)
     done = translating.read_translations(path)
     work = [
         (teacher.TEACHER, text)
@@ -208,7 +260,7 @@ def ingest_teacher(
         if (found := done.get((teacher.TEACHER, text.id))) is None or found.output is None
     ]
     spent = sum(record.cost_usd for record in done.values())
-    estimate = teacher.estimate_usd(text for _, text in work)
+    estimate = teacher.estimate_usd((text for _, text in work), tgt)
     typer.echo(
         f"{len(work)} sentences for {teacher.TEACHER_NAME}, at most about ${estimate:.2f}. "
         f"${spent:.2f} spent so far, limit ${max_cost_usd:.2f}"
@@ -227,7 +279,7 @@ def ingest_teacher(
         completer = teacher.DeepSeek(api_key)
         try:
             spent = translating.complete_all(
-                work, teacher.prompt, completer, path, max_cost_usd, spent
+                work, lambda text: teacher.prompt(text, tgt), completer, path, max_cost_usd, spent
             )
         except (translating.BudgetExceeded, translating.RequestRejected) as err:
             typer.echo(f"stopped: {err}. Finished work is saved.", err=True)
@@ -235,7 +287,7 @@ def ingest_teacher(
     records = translating.read_translations(path)
     failed = sum(record.output is None for record in records.values())
     typer.echo(f"${spent:.2f} spent in total, {failed} failed. Run again to retry failures.")
-    _store_events(teacher.to_events(texts, records), teacher.source_name(name), data_dir)
+    _store_events(teacher.to_events(texts, records, tgt), teacher.source_name(name), data_dir, tgt)
 
 
 @app.command()
@@ -246,9 +298,7 @@ def curate(
     """Dedupe, score, split and leak-check stored events."""
     settings = CurationConfig.from_toml(config) if config else CurationConfig()
     events = [
-        event
-        for path in sorted((data_dir / "events").glob("*.jsonl"))
-        for event in read_jsonl(path, FeedbackEvent)
+        event for path in layout.event_files(data_dir) for event in read_jsonl(path, FeedbackEvent)
     ]
     segments = [
         segment
@@ -312,7 +362,10 @@ def _build_snapshot(
 
 
 def _registry(data_dir: Path) -> Registry:
-    return Registry(data_dir / "registry" / "registry.sqlite")
+    try:
+        return Registry(data_dir / "registry" / "registry.sqlite")
+    except NeedsMigration as err:
+        raise typer.BadParameter(str(err)) from None
 
 
 def _snapshot_manifest(data_dir: Path, digest: str) -> dict[str, Any] | None:
@@ -345,6 +398,7 @@ def registry_add(
         record = registry.register(
             ModelRecord(
                 id=config.name,
+                language=config.target_language,
                 base_model=config.base_model,
                 start_from=config.start_from,
                 method=config.method,
@@ -895,7 +949,7 @@ def promote(
         if config_hash(run_path) != record.run_config_hash:
             raise typer.BadParameter(f"{run_path} has changed since {model_id} was trained")
         gate_config = RunConfig.from_toml(run_path).gate
-        against = gate.weights_to_beat(record, registry.live())
+        against = gate.weights_to_beat(record, registry.live(record.language))
 
         main = EvalConfig.from_toml(eval_config)
         guarded = EvalConfig.from_toml(guard)
@@ -1034,6 +1088,12 @@ def serve_deploy(model_id: str, yes: Confirm = False, data_dir: DataDir = Path("
         raise typer.BadParameter(
             f"{model_id} is {record.status}; only a model that passed the gate goes live"
         )
+    if record.language != _first():
+        raise typer.BadParameter(
+            f"{model_id} translates into {record.language}. The endpoint serves one merged "
+            f"model, {_first()}'s, until it serves an adapter per language "
+            "(docs/decisions/0025, step 4)"
+        )
     typer.echo(f"deploys {model_id} as the live endpoint, behind Modal's proxy auth")
     if not yes:
         typer.echo("Nothing was deployed. Pass --yes to deploy.")
@@ -1041,11 +1101,15 @@ def serve_deploy(model_id: str, yes: Confirm = False, data_dir: DataDir = Path("
     _serve_key()
     os.environ["FLYWHEEL_SERVE_MODE"] = "live"
     os.environ["FLYWHEEL_SERVE_WEIGHTS"] = model_id
+    os.environ["FLYWHEEL_SERVE_LANGUAGE"] = record.language
     import modal
 
     from flywheel.serve import modal_app
 
-    if not modal_app.LIVE or model_id != modal_app.WEIGHTS_KEY:
+    if not modal_app.LIVE or (model_id, record.language) != (
+        modal_app.WEIGHTS_KEY,
+        modal_app.LANGUAGE,
+    ):
         raise typer.BadParameter(
             "the serving app was loaded with other settings; deploy on its own"
         )
@@ -1281,23 +1345,22 @@ COMPARISONS_SOURCE = "ai-lang-translation"
 POSITION_CONFIG = Path("configs/eval.baseline.toml")
 
 
-def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_dir: Path) -> Any:
-    """The real work behind each stage of `flywheel cycle`."""
+def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path) -> Any:
+    """The real work behind each stage of `flywheel cycle`, for one language."""
     from flywheel.cycle import configs as cycle_configs
     from flywheel.cycle import ledger
     from flywheel.cycle.run import Steps, TrainStatus
 
     root = data_dir / "cycle"
-    ledger_path = root / "ledger.jsonl"
+    ledger_path = layout.ledger_path(data_dir)
+    code = plan.code
 
     def paths(name: str) -> cycle_configs.RunPaths:
         return cycle_configs.RunPaths.under(root / "configs", name)
 
     def refresh_data() -> str:
-        if comparisons_export is not None:
-            ingest_comparisons(comparisons_export, data_dir, settings.training_from)
-        curate(data_dir, None)
-        dataset = DatasetConfig(target_languages=[settings.trigger.target_language])
+        refresh()
+        dataset = DatasetConfig(target_languages=[code])
         return _build_snapshot("sft", data_dir, dataset).digest
 
     def votes_in(digest: str) -> int:
@@ -1307,7 +1370,7 @@ def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_
     def live() -> str | None:
         registry = _registry(data_dir)
         try:
-            record = registry.live()
+            record = registry.live(code)
             return record.id if record else None
         finally:
             registry.close()
@@ -1326,13 +1389,15 @@ def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_
     def next_name() -> str:
         registry = _registry(data_dir)
         try:
-            taken = [m.id for m in registry.models() if m.id.startswith(settings.run.name_prefix)]
+            taken = [
+                m.id for m in registry.models(language=code) if m.id.startswith(plan.name_prefix)
+            ]
         finally:
             registry.close()
-        return f"{settings.run.name_prefix}-{len(taken) + 1}"
+        return f"{plan.name_prefix}-{len(taken) + 1}"
 
     def write_configs(name: str, digest: str, against: str | None) -> None:
-        cycle_configs.write_all(root / "configs", settings, name, digest, against)
+        cycle_configs.write_all(root / "configs", plan, name, digest, against)
 
     def estimate_training(name: str) -> float:
         config = RunConfig.from_toml(paths(name).run)
@@ -1368,7 +1433,8 @@ def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_
 
     def gate_step(name: str) -> "gate.Outcome":
         run = paths(name)
-        promote(name, run.eval, run.guard, POSITION_CONFIG, data_dir)
+        position = POSITION_CONFIG if code == _first() else None
+        promote(name, run.eval, run.guard, position, data_dir)
         registry = _registry(data_dir)
         try:
             status = registry.get(name).status
@@ -1408,8 +1474,37 @@ def _cycle_steps(settings: "CycleConfig", comparisons_export: Path | None, data_
         write_audit=write_audit,
         audit_done=audit_done,
         spent_this_month=lambda: ledger.spent_in_month(ledger_path),
-        record_spend=lambda run, kind, usd: ledger.record(ledger_path, run, kind, usd),
+        record_spend=lambda run, kind, usd: ledger.record(ledger_path, run, code, kind, usd),
+        spent_on_language=lambda: ledger.spent_in_month(ledger_path, language=code),
     )
+
+
+def _cycle_languages(only: str | None) -> list[str]:
+    """The languages a pass covers: every live one, or the one asked for."""
+    if only is not None:
+        _target(only)
+        return [only]
+    return [language.code for language in languages.load().targets("live")]
+
+
+@app.command()
+def migrate(
+    yes: Annotated[bool, typer.Option("--yes", help="Make the changes.")] = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Move data from before languages were config into the first language's places, once."""
+    first = _first()
+    changes = layout.pending(data_dir, first)
+    if not changes:
+        typer.echo("nothing to migrate")
+        return
+    for line in changes:
+        typer.echo(line)
+    if not yes:
+        typer.echo("Nothing was changed. Pass --yes to migrate.")
+        return
+    layout.migrate(data_dir, first)
+    typer.echo(f"migrated {len(changes)} items to {first}")
 
 
 @app.command()
@@ -1418,6 +1513,9 @@ def cycle(
     comparisons_export: Annotated[
         Path | None,
         typer.Option("--comparisons", help="An export of the app's comparisons table to load."),
+    ] = None,
+    language: Annotated[
+        str | None, typer.Option(help="Only this language. Default: every live one.")
     ] = None,
     yes: Annotated[
         bool,
@@ -1428,26 +1526,45 @@ def cycle(
     """Move the loop forward: new votes, a new version, the gate, live, the audit.
 
     Safe to run on a schedule. Each run carries on from where the last one stopped,
-    and stops when it has to wait, such as for training or for the audit.
+    and stops when it has to wait, such as for training or for the audit. Each live
+    language has its own pass, one after another.
     """
-    from flywheel.cycle.config import CycleConfig
+    from flywheel.cycle.config import plan
     from flywheel.cycle.run import Settings, advance
 
     settings = CycleConfig.from_toml(config)
-    run_settings = Settings(
-        min_new_votes=settings.trigger.min_new_votes,
-        monthly_usd=settings.budget.monthly_usd,
-        eval_usd=settings.budget.eval_usd,
-        spend=yes,
-    )
-    state = advance(
-        data_dir / "cycle" / "state.json",
-        _cycle_steps(settings, comparisons_export, data_dir),
-        run_settings,
-    )
-    for message in run_settings.messages:
-        typer.echo(message)
-    typer.echo(f"stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
+    _require_migrated(data_dir)
+    codes = _cycle_languages(language)
+    plans = [plan(settings, code) for code in codes]
+    refreshed: list[bool] = []
+
+    def refresh() -> None:
+        """Load the scan and curate once a pass, for whichever language needs it first."""
+        if refreshed:
+            return
+        if comparisons_export is not None:
+            _import_comparisons(comparisons_export, data_dir, _training_from())
+        curate(data_dir, None)
+        refreshed.append(True)
+
+    if not plans:
+        typer.echo("no language is live")
+    for each in plans:
+        run_settings = Settings(
+            min_new_votes=each.min_new_votes,
+            monthly_usd=settings.budget.monthly_usd,
+            eval_usd=settings.budget.eval_usd,
+            spend=yes,
+            language_usd=each.monthly_usd,
+        )
+        state = advance(
+            layout.state_path(data_dir, each.code),
+            _cycle_steps(each, refresh, data_dir),
+            run_settings,
+        )
+        for message in run_settings.messages:
+            typer.echo(f"{each.code}: {message}")
+        typer.echo(f"{each.code}: stage {state.stage}" + (f" ({state.run})" if state.run else ""))
 
 
 @app.command()
@@ -1455,28 +1572,40 @@ def status(
     config: Annotated[Path, typer.Option(help="The cycle TOML file.")] = Path("configs/cycle.toml"),
     data_dir: DataDir = Path("data"),
 ) -> None:
-    """Where the loop stands: the live version, the stage, this month's spending, the log."""
+    """Where the loop stands: each language's live version, stage and log, and the spending."""
     from flywheel.cycle import ledger
     from flywheel.cycle.run import CycleState
 
     settings = CycleConfig.from_toml(config)
-    state = CycleState.load(data_dir / "cycle" / "state.json")
+    _require_migrated(data_dir)
+    ledger_path = layout.ledger_path(data_dir)
+    spent = ledger.spent_in_month(ledger_path)
+    typer.echo(f"spent this month: ${spent:.2f} of ${settings.budget.monthly_usd:.2f}")
     registry = _registry(data_dir)
     try:
-        live = registry.live()
+        registered = registry.languages()
+        live = {code: registry.live(code) for code in registered}
     finally:
         registry.close()
-    spent = ledger.spent_in_month(data_dir / "cycle" / "ledger.jsonl")
-    typer.echo(f"live: {live.id if live else 'none'}")
-    typer.echo(f"stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
-    typer.echo(f"spent this month: ${spent:.2f} of ${settings.budget.monthly_usd:.2f}")
-    if state.stage == "audit" and state.run:
-        typer.echo(
-            f"waiting for the audit of {state.run}: "
-            f"`flywheel remote sheet {state.run}` fetches the sheet for the speaker"
-        )
-    for line in state.log[-10:]:
-        typer.echo(f"  {line}")
+    known = languages.load()
+    shown = sorted({lang.code for lang in known.targets("live", "onboarding")} | set(registered))
+    for code in shown:
+        state = CycleState.load(layout.state_path(data_dir, code))
+        record = live.get(code)
+        name = known.name(code) if code in known else code
+        cap = known.get(code).settings.monthly_usd if code in known else None
+        here = ledger.spent_in_month(ledger_path, language=code)
+        typer.echo(f"{name} ({code}), {known.get(code).status if code in known else 'no file'}")
+        typer.echo(f"  live: {record.id if record else 'none'}")
+        typer.echo(f"  stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
+        typer.echo(f"  spent this month: ${here:.2f}" + (f" of ${cap:.2f}" if cap else ""))
+        if state.stage == "audit" and state.run:
+            typer.echo(
+                f"  waiting for the audit of {state.run}: "
+                f"`flywheel remote sheet {state.run}` fetches the sheet for the speaker"
+            )
+        for line in state.log[-10:]:
+            typer.echo(f"    {line}")
 
 
 audit_app = typer.Typer(no_args_is_help=True, help="The blind audit of a version after release.")
@@ -1515,9 +1644,17 @@ def audit_decide(
             registry.hold(model_id, "audit passed", evidence)
             typer.echo(f"{model_id} passed its audit and stays live")
             return
+        language = registry.get(model_id).language
         restored = registry.rollback(model_id, "audit failed: human", evidence)
     finally:
         registry.close()
+    if language != _first():
+        # Nothing of this language is served until the adapter endpoint (0025, step 4).
+        found = f"{restored.id} is its live version again" if restored else "it has none live"
+        typer.echo(
+            f"{model_id} failed its audit; {found}. {languages.name(_first())} is untouched."
+        )
+        return
     if restored is not None:
         serve_deploy(restored.id, True, data_dir)
         typer.echo(f"{model_id} failed its audit; {restored.id} is live again")

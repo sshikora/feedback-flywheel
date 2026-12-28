@@ -15,12 +15,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from flywheel import languages
 from flywheel.curate.report import language_pairs, origin_shares
 from flywheel.datasets.builders import Build
 from flywheel.datasets.card import render_card
 from flywheel.datasets.config import DatasetConfig
 from flywheel.ingest import opus, teacher
-from flywheel.schema import DpoPair, SftExample
+from flywheel.schema import DpoPair, FeedbackEvent, SftExample
 from flywheel.storage import write_json
 
 Kind = Literal["sft", "dpo"]
@@ -39,6 +40,23 @@ def serialize(examples: Sequence[BaseModel]) -> str:
 
 def content_hash(examples: Sequence[BaseModel]) -> str:
     return hashlib.sha256(serialize(examples).encode()).hexdigest()
+
+
+def _licenses(events: list[FeedbackEvent]) -> dict[str, dict[str, str]]:
+    """License and attribution for each source, for each target language it reaches.
+
+    A source with different terms in two languages, such as one corpus pinned for each,
+    is listed once per language.
+    """
+    known = languages.load()
+    found: dict[str, dict[str, str]] = {}
+    for tgt in sorted({event.input.tgt_lang for event in events}):
+        if tgt not in known or not known.get(tgt).is_target:
+            continue
+        sources = dict(Counter(e.source for e in events if e.input.tgt_lang == tgt))
+        for source, entry in {**opus.licenses(sources, tgt), **teacher.licenses(sources)}.items():
+            found[source if found.get(source, entry) == entry else f"{source}:{tgt}"] = entry
+    return found
 
 
 def manifest(
@@ -77,7 +95,7 @@ def manifest(
         "config": config.model_dump(),
         "source": source,
         "counts": counts,
-        "licenses": {**opus.licenses(counts["sources"]), **teacher.licenses(counts["sources"])},
+        "licenses": _licenses(events),
     }
 
 

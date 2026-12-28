@@ -2,8 +2,9 @@
 
 The volume holds what `data/` holds on a laptop: events, snapshots, the registry,
 runs, ratings and the cycle's state and ledger, but not downloaded weights. Each
-day the job scans the app's comparisons table for new votes, then runs
-`flywheel cycle --yes`, which spends only inside the monthly budget. The raw scan
+day the job scans the app's comparisons table for new votes into every live
+language, then runs `flywheel cycle --yes`, which gives each language a pass and
+spends only inside the monthly budget. The raw scan
 stays on the container's own disk and is deleted once the importer has scrubbed
 it, so only scrubbed events reach the volume.
 
@@ -81,24 +82,33 @@ def _flywheel(*args: str) -> str:
 def _scan(path: Path) -> None:
     import boto3
 
-    from flywheel.cycle.config import CycleConfig
+    from flywheel import languages
     from flywheel.cycle.scan import scan_votes, write_scan
 
-    target = CycleConfig.from_toml(ROOT / "configs" / "cycle.toml").trigger.target_language
+    targets = [language.code for language in languages.load().targets("live")]
     client = boto3.client("dynamodb", region_name=os.environ["AWS_REGION"])
-    items = scan_votes(client, os.environ["COMPARISONS_TABLE"], target)
+    items = scan_votes(client, os.environ["COMPARISONS_TABLE"], targets)
     write_scan(path, items)
-    print(f"scanned {len(items)} voted comparisons into {target}")
+    print(f"scanned {len(items)} voted comparisons into {', '.join(targets) or 'no language'}")
+
+
+def _migrate() -> str:
+    """Move data from before languages were config, once. Does nothing after that."""
+    return _flywheel("migrate", "--yes")
 
 
 def _cycle(spend: bool) -> str:
+    migrated = _migrate()
     with tempfile.TemporaryDirectory() as scratch:
         export = Path(scratch) / "comparisons.json"
         _scan(export)
-        return _flywheel("cycle", "--comparisons", str(export), *(["--yes"] if spend else []))
+        return migrated + _flywheel(
+            "cycle", "--comparisons", str(export), *(["--yes"] if spend else [])
+        )
 
 
 def _audit(model: str, sheet: bytes, rater: str) -> str:
+    _migrate()
     with tempfile.TemporaryDirectory() as scratch:
         scored = Path(scratch) / "scored.csv"
         scored.write_bytes(sheet)

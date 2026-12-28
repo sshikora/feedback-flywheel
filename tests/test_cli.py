@@ -64,7 +64,7 @@ def test_ingest_then_curate(tmp_path, flores_cache):
     assert "2 of 2 votes cleared for training" in output
     assert "stored 2 events" in output
 
-    output = run("ingest", "flores", "--data-dir", data, "--cache-dir", flores_cache)
+    output = run("ingest", "flores", "ceb", "--data-dir", data, "--cache-dir", flores_cache)
     assert "stored 2 devtest segments" in output
     assert len(read_jsonl(data / "eval" / "flores200-devtest-en-ceb.jsonl", EvalSegment)) == 2
 
@@ -156,7 +156,7 @@ def test_a_run_config_must_name_a_built_snapshot(tmp_path):
 
 def test_ingest_a_corpus_and_build_from_it(tmp_path, monkeypatch):
     cache = tmp_path / "cache"
-    archive = cache / "opus" / opus.CORPORA["tatoeba"].archive_name
+    archive = cache / "opus" / opus.corpus("tatoeba", "ceb").archive_name
     archive.parent.mkdir(parents=True)
     with zipfile.ZipFile(archive, "w") as zipped:
         zipped.writestr("Tatoeba.ceb-en.en", "I woke up at five.\nEdit $1\n")
@@ -164,7 +164,7 @@ def test_ingest_a_corpus_and_build_from_it(tmp_path, monkeypatch):
     monkeypatch.setattr(opus, "_verify", lambda _archive, _spec: None)
     data = tmp_path / "data"
 
-    output = run("ingest", "opus", "tatoeba", "--data-dir", data, "--cache-dir", cache)
+    output = run("ingest", "opus", "tatoeba", "ceb", "--data-dir", data, "--cache-dir", cache)
     assert "skipped 1 (markup)" in output
     assert "CC BY 2.0 FR" in output
     assert "stored 1 events" in output
@@ -180,8 +180,11 @@ def test_ingest_a_corpus_and_build_from_it(tmp_path, monkeypatch):
 
 
 def test_an_unknown_corpus_is_refused(tmp_path):
-    assert "unknown corpus 'wikimedia'" in fail(
-        "ingest", "opus", "wikimedia", "--data-dir", tmp_path
+    assert "unknown corpus 'wikimedia' for ceb" in fail(
+        "ingest", "opus", "wikimedia", "ceb", "--data-dir", tmp_path
+    )
+    assert "no language file for 'tl'" in fail(
+        "ingest", "opus", "tatoeba", "tl", "--data-dir", tmp_path
     )
 
 
@@ -245,22 +248,22 @@ def test_teacher_translates_stored_text_into_synthetic_events(tmp_path, monkeypa
     ]
     write_jsonl(data / "sources" / "tatoeba.jsonl", texts)
     human = make_event("h1", text="Where is the church?", outputs={"human:x": "Asa ang simbahan?"})
-    write_jsonl(data / "events" / "opus-tatoeba.jsonl", [human])
+    write_jsonl(data / "events" / "ceb" / "opus-tatoeba.jsonl", [human])
     fake = FlakyTeacher(fail="market")
     monkeypatch.setattr(teacher, "DeepSeek", fake)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "key")
 
-    output = run("ingest", "teacher", "tatoeba", "--data-dir", data)
+    output = run("ingest", "teacher", "tatoeba", "ceb", "--data-dir", data)
     assert "skipped 1 (already has a human translation)" in output
     assert "2 sentences for DeepSeek V4.1 Flash" in output
     assert "Nothing was sent" in output
     assert fake.prompts == []
-    assert not (data / "events" / "teacher-tatoeba.jsonl").exists()
+    assert not (data / "events" / "ceb" / "teacher-tatoeba.jsonl").exists()
 
-    output = run("ingest", "teacher", "tatoeba", "--yes", "--data-dir", data)
+    output = run("ingest", "teacher", "tatoeba", "ceb", "--yes", "--data-dir", data)
     assert "1 failed" in output
     assert "stored 1 events" in output
-    output = run("ingest", "teacher", "tatoeba", "--yes", "--data-dir", data)
+    output = run("ingest", "teacher", "tatoeba", "ceb", "--yes", "--data-dir", data)
     assert "1 sentences for DeepSeek" in output
     assert "0 failed" in output and "stored 2 events" in output
     assert len(fake.prompts) == 3
@@ -278,7 +281,7 @@ def test_teacher_translates_stored_text_into_synthetic_events(tmp_path, monkeypa
 
 def test_teacher_refuses_without_source_text_or_over_its_limit(tmp_path, monkeypatch):
     assert "Run `flywheel ingest source wikinews`" in fail(
-        "ingest", "teacher", "wikinews", "--data-dir", tmp_path
+        "ingest", "teacher", "wikinews", "ceb", "--data-dir", tmp_path
     )
     text = SourceText(id="t:0", corpus="tatoeba", document=None, text="I woke up at five.")
     write_jsonl(tmp_path / "sources" / "tatoeba.jsonl", [text])
@@ -286,7 +289,15 @@ def test_teacher_refuses_without_source_text_or_over_its_limit(tmp_path, monkeyp
     monkeypatch.setattr(teacher, "DeepSeek", fake)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "key")
     output = fail(
-        "ingest", "teacher", "tatoeba", "--yes", "--max-cost-usd", "0", "--data-dir", tmp_path
+        "ingest",
+        "teacher",
+        "tatoeba",
+        "ceb",
+        "--yes",
+        "--max-cost-usd",
+        "0",
+        "--data-dir",
+        tmp_path,
     )
     assert "over the limit" in output
     assert fake.prompts == []
@@ -304,9 +315,10 @@ def test_a_speaker_checks_a_sample_of_teacher_pairs(tmp_path):
         )
         for n, text in enumerate(texts)
     }
-    write_jsonl(data / "events" / "teacher-tatoeba.jsonl", teacher.to_events(texts, answers))
+    events = data / "events" / "ceb"
+    write_jsonl(events / "teacher-tatoeba.jsonl", teacher.to_events(texts, answers, "ceb"))
     human = [make_reference(f"h{n}", text=f"Human line {n}.") for n in range(3)]
-    write_jsonl(data / "events" / "opus-tatoeba.jsonl", human)
+    write_jsonl(events / "opus-tatoeba.jsonl", human)
     config = tmp_path / "curation.toml"
     config.write_text("heldout_pct = 0\n")
     run("curate", "--data-dir", data, "--config", config)

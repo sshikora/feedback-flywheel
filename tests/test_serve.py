@@ -101,6 +101,7 @@ def test_only_a_model_that_passed_the_gate_can_be_deployed(tmp_path):
     registry.register(
         ModelRecord(
             id="cand-1",
+            language="ceb",
             base_model="Org/Base",
             method="sft",
             dataset_hash="0" * 64,

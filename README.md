@@ -73,17 +73,17 @@ Requires [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
-uv run flywheel ingest flores --src en --tgt ceb --split devtest
-uv run flywheel ingest flores --src en --tgt ceb --split dev
-uv run flywheel ingest opus tatoeba    # and translatewiki, bible-uedin
-uv run flywheel ingest source wikinews # English for a teacher to translate; and tatoeba
-uv run flywheel ingest teacher wikinews  # DeepSeek translates it; needs DEEPSEEK_API_KEY and --yes
+uv run flywheel ingest flores ceb --split devtest
+uv run flywheel ingest flores ceb --split dev
+uv run flywheel ingest opus tatoeba ceb    # and translatewiki, bible-uedin
+uv run flywheel ingest source wikinews     # English for a teacher to translate; and tatoeba
+uv run flywheel ingest teacher wikinews ceb  # DeepSeek translates it; needs DEEPSEEK_API_KEY and --yes
 uv run flywheel ingest comparisons tests/fixtures/comparisons_scan.json --training-from 2026-10-27
 uv run flywheel curate
 uv run flywheel build sft    # and `build dpo`
 ```
 
-Both FLORES splits are loaded so that curation keeps their text out of training. The OPUS corpora are the ones whose license and origin passed the check in [0015](docs/decisions/0015-public-parallel-text.md), and each data card credits them. Votes may train only if they were cast after `--training-from`, the date the app's privacy page began naming the training provider. Without it, none may. Output lands in `data/`, which is never committed. `data/curated/report.json` has the counts behind each decision: what was dropped and why, the human versus synthetic share, and vote statistics by model. Each build writes a snapshot to `data/datasets/`, named by the hash of its examples, with a manifest and a data card.
+Each language is a file in [configs/languages](configs/languages), read on top of [default.toml](configs/languages/default.toml): its name, its FLORES code, its status, its settings for the loop, and the corpora reviewed for it ([0025](docs/decisions/0025-many-languages.md)). No language code is in the Python. Both FLORES splits are loaded so that curation keeps their text out of training. The OPUS corpora are the ones whose license and origin passed the check in [0015](docs/decisions/0015-public-parallel-text.md), and each data card credits them. Votes may train only if they were cast after the language's `training_from`, when the app's privacy page began covering it, or after `--training-from` given for every language. Without either, none may. Output lands in `data/`, which is never committed. `data/curated/report.json` has the counts behind each decision: what was dropped and why, the human versus synthetic share, and vote statistics by model. Each build writes a snapshot to `data/datasets/`, named by the hash of its examples, with a manifest and a data card.
 
 ### Evaluate models
 
@@ -124,6 +124,7 @@ A pass makes the model the challenger, and a fail holds it as a candidate. Both 
 ```sh
 uv run flywheel cycle --comparisons <export.json>         # reports what it would do, spends nothing
 uv run flywheel cycle --comparisons <export.json> --yes   # trains, evaluates and goes live, inside the budget
+uv run flywheel cycle --language ceb                      # one language; by default, every live one
 uv run flywheel audit decide <name>                        # after the audit sheet comes back scored
 ```
 
@@ -133,12 +134,14 @@ On Modal it runs once a day against a private data volume, and reads new votes f
 deploy/cycle-setup.sh                         # once: the read-only AWS key and the Modal secrets
 uv run flywheel remote seed --yes             # once: copy data/ to the volume, without weights
 uv run flywheel remote deploy                 # the daily schedule
-uv run flywheel remote status                 # the live version, the stage, the month's spending
+uv run flywheel remote status                 # each language's live version and stage, the month's spending
 uv run flywheel remote sheet <name>           # the blind audit sheet for the speaker
 uv run flywheel remote audit <name> <scored.csv>
 ```
 
-[configs/cycle.toml](configs/cycle.toml) sets how many new votes start a run and the monthly budget. It also holds the template for each run's config, which is written and hashed before training. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.
+[configs/cycle.toml](configs/cycle.toml) sets the monthly budget every language shares, and the template for each run's config, which is written and hashed before training. Each language's file sets how many new votes start its run, its cap inside the budget and its gate. Each live language gets its own pass, with its own state, and a model in the registry belongs to one language: promoting or rolling back one language's model never touches another's. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.
+
+Data from before languages were config belongs to Cebuano, and `flywheel migrate --yes` moves it into Cebuano's places once. The job on Modal runs it before every pass, and it does nothing after the first.
 
 ## How curation protects the evaluation
 

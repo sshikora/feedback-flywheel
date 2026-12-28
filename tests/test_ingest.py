@@ -146,7 +146,7 @@ def test_flores_rejects_misaligned_files(tmp_path):
 
 
 def test_flores_rejects_unknown_languages_and_splits(tmp_path):
-    with pytest.raises(ValueError, match="no FLORES code"):
+    with pytest.raises(ValueError, match="no language file"):
         flores.load_segments(tmp_path / "unused", "en", "xx", "devtest")
     with pytest.raises(ValueError, match="unknown split"):
         flores.load_segments(tmp_path / "unused", "en", "ceb", "test")
@@ -166,7 +166,7 @@ def test_flores_accepts_an_archive_with_the_pinned_hash(tmp_path, monkeypatch):
 
 
 def _opus_archive(path: Path, name: str, english: list[str], cebuano: list[str]) -> Path:
-    stem = opus.CORPORA[name].opus_name
+    stem = opus.corpus(name, "ceb").opus_name
     with zipfile.ZipFile(path, "w") as zipped:
         zipped.writestr(f"{stem}.ceb-en.en", "".join(line + "\n" for line in english))
         zipped.writestr(f"{stem}.ceb-en.ceb", "".join(line + "\n" for line in cebuano))
@@ -175,7 +175,7 @@ def _opus_archive(path: Path, name: str, english: list[str], cebuano: list[str])
 
 def test_a_corpus_pair_becomes_a_reference_event(tmp_path):
     archive = _opus_archive(tmp_path / "t.zip", "tatoeba", ["Please have a drink."], ["Tagay."])
-    (event,) = opus.load_events(archive, "tatoeba").events
+    (event,) = opus.load_events(archive, "tatoeba", "ceb").events
     assert event.id == "opus:tatoeba:v2026-07-08:en-ceb:0"
     assert (event.source, event.origin) == ("opus-tatoeba", "human")
     assert (event.input.text, event.chosen_output) == ("Please have a drink.", "Tagay.")
@@ -186,7 +186,7 @@ def test_a_corpus_pair_becomes_a_reference_event(tmp_path):
 
 def test_the_other_direction_swaps_the_sides(tmp_path):
     archive = _opus_archive(tmp_path / "t.zip", "tatoeba", ["Wait."], ["Hulat."])
-    (event,) = opus.load_events(archive, "tatoeba", src="ceb", tgt="en").events
+    (event,) = opus.load_events(archive, "tatoeba", "ceb", src="ceb").events
     assert (event.input.text, event.chosen_output) == ("Hulat.", "Wait.")
 
 
@@ -202,44 +202,46 @@ def test_the_other_direction_swaps_the_sides(tmp_path):
 )
 def test_markup_and_empty_pairs_are_skipped(tmp_path, english, cebuano, reason):
     archive = _opus_archive(tmp_path / "w.zip", "translatewiki", [english], [cebuano])
-    result = opus.load_events(archive, "translatewiki")
+    result = opus.load_events(archive, "translatewiki", "ceb")
     assert result.events == []
     assert result.skipped == {reason: 1}
 
 
 def test_a_corpus_is_refused_for_another_pair_or_when_unknown(tmp_path):
     with pytest.raises(ValueError, match="pinned for ceb-en"):
-        opus.load_events(tmp_path / "unused", "tatoeba", src="en", tgt="tl")
+        opus.load_events(tmp_path / "unused", "tatoeba", "ceb", src="tl")
     with pytest.raises(ValueError, match="unknown corpus"):
-        opus.load_events(tmp_path / "unused", "wikimedia")
+        opus.load_events(tmp_path / "unused", "wikimedia", "ceb")
+    with pytest.raises(KeyError, match="no language file"):
+        opus.load_events(tmp_path / "unused", "tatoeba", "tl")
 
 
 def test_a_misaligned_corpus_is_refused(tmp_path):
     archive = _opus_archive(tmp_path / "t.zip", "tatoeba", ["One.", "Two."], ["Usa."])
     with pytest.raises(ValueError, match="misaligned"):
-        opus.load_events(archive, "tatoeba")
+        opus.load_events(archive, "tatoeba", "ceb")
 
 
 def test_a_corpus_download_with_the_wrong_hash_is_refused(tmp_path):
-    archive = tmp_path / "opus" / opus.CORPORA["tatoeba"].archive_name
+    archive = tmp_path / "opus" / opus.corpus("tatoeba", "ceb").archive_name
     archive.parent.mkdir()
     archive.write_bytes(b"tampered")
     with pytest.raises(ValueError, match="sha256"):
-        opus.fetch_archive("tatoeba", tmp_path)
+        opus.fetch_archive("tatoeba", "ceb", tmp_path)
 
 
 def test_a_corpus_download_with_the_pinned_hash_is_used(tmp_path, monkeypatch):
     content = b"pretend archive"
-    pinned = replace(opus.CORPORA["tatoeba"], sha256=hashlib.sha256(content).hexdigest())
-    monkeypatch.setitem(opus.CORPORA, "tatoeba", pinned)
+    pinned = replace(opus.corpus("tatoeba", "ceb"), sha256=hashlib.sha256(content).hexdigest())
+    monkeypatch.setattr(opus, "corpora", lambda tgt: {"tatoeba": pinned})
     archive = tmp_path / "opus" / pinned.archive_name
     archive.parent.mkdir()
     archive.write_bytes(content)
-    assert opus.fetch_archive("tatoeba", tmp_path) == archive
+    assert opus.fetch_archive("tatoeba", "ceb", tmp_path) == archive
 
 
 def test_licenses_cover_only_the_corpora_present():
-    found = opus.licenses({"opus-tatoeba": 3, "ai-lang-translation": 9})
+    found = opus.licenses({"opus-tatoeba": 3, "ai-lang-translation": 9}, "ceb")
     assert list(found) == ["opus-tatoeba"]
     assert found["opus-tatoeba"]["license"] == "CC BY 2.0 FR"
     assert "tatoeba.org" in found["opus-tatoeba"]["attribution"]

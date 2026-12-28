@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from flywheel.prompts import LANGUAGE_NAMES, detection_answer, translation_prompt
+from flywheel import languages
+from flywheel.prompts import detection_answer, translation_prompt
 from flywheel.schema import DpoPair, SftExample
 
 
@@ -62,8 +63,9 @@ def write_training_file(examples: Sequence[SftExample | DpoPair], path: Path) ->
 
 
 def _prompt(example: SftExample | DpoPair) -> str:
-    languages = [example.tgt_lang] if example.auto_detect else [example.src_lang, example.tgt_lang]
-    if any(code not in LANGUAGE_NAMES for code in languages):
+    codes = [example.tgt_lang] if example.auto_detect else [example.src_lang, example.tgt_lang]
+    known = languages.load()
+    if any(code not in known for code in codes):
         raise Unformattable("unsupported_language")
     source = None if example.auto_detect else example.src_lang
     return translation_prompt(example.source, example.tgt_lang, source, example.tone)

@@ -13,6 +13,9 @@ LIVE: frozenset[Status] = frozenset({"challenger", "champion"})
 
 class ModelRecord(Record):
     id: str
+    language: str = Field(
+        pattern=r"^[a-z]{2,3}$", description="The code of the language it translates into."
+    )
     base_model: str
     start_from: str | None = None
     method: Literal["sft", "dpo"]

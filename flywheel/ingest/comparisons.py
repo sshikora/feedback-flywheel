@@ -14,7 +14,7 @@ comparison, since only shared comparisons have a public page.
 import gzip
 import json
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -41,9 +41,17 @@ class ComparisonsImport:
     skipped: Counter[str]
 
 
-def load_comparisons(path: Path, training_from: datetime | None = None) -> ComparisonsImport:
-    """Load voted comparisons. Votes cast at or after `training_from` may train."""
-    if training_from is not None and training_from.tzinfo is None:
+TrainingFrom = datetime | Mapping[str, datetime] | None
+
+
+def load_comparisons(path: Path, training_from: TrainingFrom = None) -> ComparisonsImport:
+    """Load voted comparisons. Votes cast at or after `training_from` may train.
+
+    One time for every language, or a time per target language, where a language
+    left out has no votes cleared for training.
+    """
+    times = training_from.values() if isinstance(training_from, Mapping) else [training_from]
+    if any(time is not None and time.tzinfo is None for time in times):
         raise ValueError("training_from needs a time zone")
     events: list[FeedbackEvent] = []
     skipped: Counter[str] = Counter()
@@ -98,7 +106,7 @@ def _unwrap(value: Any) -> Any:
     return value
 
 
-def _to_event(comparison: dict[str, Any], training_from: datetime | None) -> FeedbackEvent:
+def _to_event(comparison: dict[str, Any], training_from: TrainingFrom) -> FeedbackEvent:
     vote = comparison["vote"]
     source_language = comparison.get("sourceLanguage")
     event = FeedbackEvent(
@@ -122,7 +130,12 @@ def _to_event(comparison: dict[str, Any], training_from: datetime | None) -> Fee
         ),
         consent=Consent(training=False, publish=bool(comparison.get("shared"))),
     )
-    if training_from is None or event.created_at < training_from:
+    cutoff = (
+        training_from.get(event.input.tgt_lang)
+        if isinstance(training_from, Mapping)
+        else training_from
+    )
+    if cutoff is None or event.created_at < cutoff:
         return event
     return event.model_copy(update={"consent": event.consent.model_copy(update={"training": True})})
 

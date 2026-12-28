@@ -4,6 +4,7 @@
 # run shows up on the model card.
 
 name = "example-qwen3.5-9b-sft"
+language = "ceb"          # the target language, with a file in configs/languages
 description = "Example only. English to Cebuano translation, LoRA SFT on voted answers."
 base_model = "Qwen/Qwen3.5-9B"
 method = "sft"

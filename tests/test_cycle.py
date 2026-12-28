@@ -138,10 +138,13 @@ def test_the_ledger_counts_this_month_only(tmp_path):
     from datetime import UTC, datetime
 
     path = tmp_path / "ledger.jsonl"
-    ledger.record(path, "v1", "training", 4.0, datetime(2026, 11, 30, tzinfo=UTC))
-    ledger.record(path, "v2", "training", 5.0, datetime(2026, 12, 2, tzinfo=UTC))
-    ledger.record(path, "v2", "evaluation", 3.0, datetime(2026, 12, 3, tzinfo=UTC))
-    assert ledger.spent_in_month(path, datetime(2026, 12, 25, tzinfo=UTC)) == pytest.approx(8.0)
+    ledger.record(path, "v1", "ceb", "training", 4.0, datetime(2026, 11, 30, tzinfo=UTC))
+    ledger.record(path, "v2", "ceb", "training", 5.0, datetime(2026, 12, 2, tzinfo=UTC))
+    ledger.record(path, "v2", "ceb", "evaluation", 3.0, datetime(2026, 12, 3, tzinfo=UTC))
+    ledger.record(path, "x1", "fil", "training", 2.0, datetime(2026, 12, 4, tzinfo=UTC))
+    december = datetime(2026, 12, 25, tzinfo=UTC)
+    assert ledger.spent_in_month(path, december) == pytest.approx(10.0)
+    assert ledger.spent_in_month(path, december, language="ceb") == pytest.approx(8.0)
     assert ledger.spent_in_month(tmp_path / "none.jsonl") == 0.0
 
 
@@ -149,15 +152,18 @@ def test_the_written_configs_load_and_meet_the_live_version(tmp_path):
     from datetime import UTC, datetime
 
     from flywheel.cycle import configs
-    from flywheel.cycle.config import CycleConfig
+    from flywheel.cycle.config import CycleConfig, plan
     from flywheel.evals.config import EvalConfig
     from flywheel.train.config import RunConfig
 
-    config = CycleConfig.from_toml(Path("configs/cycle.toml"))
+    config = plan(CycleConfig.from_toml(Path("configs/cycle.toml")), "ceb")
     assert config.training_from == datetime(2026, 12, 25, 7, 3, tzinfo=UTC)
     paths = configs.write_all(tmp_path, config, "cycle-1", "a" * 64, "qwen3.5-9b-sft-teacher-1")
     run = RunConfig.from_toml(paths.run)
     assert run.gate.human_check == "after"
+    assert run.language == "ceb"
+    assert run.description.startswith("English to Cebuano translation, LoRA SFT")
+    assert run.gate.guard_set == "flores200-dev-en-ceb"
     assert run.dataset == "a" * 64
     main, guard = EvalConfig.from_toml(paths.eval), EvalConfig.from_toml(paths.guard)
     assert guard.eval_set == run.gate.guard_set != main.eval_set
@@ -186,7 +192,7 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
 
     from flywheel import cli
     from flywheel.cycle import configs
-    from flywheel.cycle.config import CycleConfig
+    from flywheel.cycle.config import CycleConfig, plan
     from flywheel.registry.store import Registry
     from flywheel.schema import HumanRating, ModelRecord
     from flywheel.storage import write_jsonl
@@ -197,6 +203,7 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
         registry.register(
             ModelRecord(
                 id=name,
+                language="ceb",
                 base_model="Qwen/Qwen3.5-9B",
                 method="sft",
                 dataset_hash="0" * 64,
@@ -210,7 +217,7 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
         )
         registry.transition(name, "challenger", "passed the gate", {})
     registry.close()
-    config = CycleConfig.from_toml(Path("configs/cycle.toml"))
+    config = plan(CycleConfig.from_toml(Path("configs/cycle.toml")), "ceb")
     configs.write_all(data / "cycle" / "configs", config, "v2", "a" * 64, "v1")
 
     rows = []
@@ -233,7 +240,7 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
     result = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
     assert result.exit_code == 0, result.output
     registry = Registry(data / "registry" / "registry.sqlite")
-    live = registry.live()
+    live = registry.live("ceb")
     registry.close()
     if outcome == "pass":
         assert "passed its audit" in result.output
@@ -266,10 +273,11 @@ def test_the_scan_asks_only_for_votes_into_the_language_and_reads_every_page(tmp
             assert name == "scan"
             return Pages()
 
-    items = scan_votes(Client(), "app-comparisons", "ceb")
+    items = scan_votes(Client(), "app-comparisons", ["ceb"])
     assert items == fixture
     assert asked["TableName"] == "app-comparisons"
-    assert asked["ExpressionAttributeValues"] == {":target": {"S": "ceb"}}
+    assert asked["ExpressionAttributeValues"] == {":target0": {"S": "ceb"}}
+    assert "#target IN (:target0)" in str(asked["FilterExpression"])
     assert "attribute_exists(#vote)" in str(asked["FilterExpression"])
     path = tmp_path / "scan" / "comparisons.json"
     write_scan(path, items)
@@ -304,9 +312,9 @@ def test_status_names_the_live_version_the_stage_and_the_spend(tmp_path):
 
     data = tmp_path / "data"
     CycleState(stage="audit", run="v2", log=["2026-12-26 06:01 v2 is live"]).save(
-        data / "cycle" / "state.json"
+        data / "cycle" / "ceb" / "state.json"
     )
-    ledger.record(data / "cycle" / "ledger.jsonl", "v2", "training", 4.5, datetime.now(UTC))
+    ledger.record(data / "cycle" / "ledger.jsonl", "v2", "ceb", "training", 4.5, datetime.now(UTC))
     result = CliRunner().invoke(cli.app, ["status", "--data-dir", str(data)])
     assert result.exit_code == 0, result.output
     assert "live: none" in result.output

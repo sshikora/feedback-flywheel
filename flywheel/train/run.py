@@ -160,6 +160,7 @@ def candidate_record(state: TrainingState, config: RunConfig) -> ModelRecord:
         raise RunRefused(f"{state.name} is {state.status}, not completed")
     return ModelRecord(
         id=state.name,
+        language=config.target_language,
         base_model=config.base_model,
         start_from=config.start_from,
         method=config.method,

@@ -146,6 +146,7 @@ def weak(s):
 def record(**overrides) -> ModelRecord:
     fields = {
         "id": "cand-1",
+        "language": "ceb",
         "base_model": "Org/Base",
         "method": "sft",
         "dataset_hash": "0" * 64,

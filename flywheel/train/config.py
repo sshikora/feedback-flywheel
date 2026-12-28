@@ -40,6 +40,12 @@ class GateConfig(Strict):
 
 class RunConfig(Strict):
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]*$")
+    language: str | None = Field(
+        default=None,
+        pattern=r"^[a-z]{2,3}$",
+        description="The target language's code. Required to register; run configs from "
+        "before decision 0025 leave it out, and were registered as the first language's.",
+    )
     description: str = Field(min_length=1)
     base_model: str = Field(min_length=1)
     start_from: str | None = Field(
@@ -61,6 +67,13 @@ class RunConfig(Strict):
         if config.method == "dpo" and config.hyperparameters.dpo_beta is None:
             raise ValueError(f"{path}: a DPO run needs hyperparameters.dpo_beta")
         return config
+
+    @property
+    def target_language(self) -> str:
+        """The language a new model from this config is registered under."""
+        if self.language is None:
+            raise ValueError(f"{self.name}'s run config must name its language")
+        return self.language
 
 
 def config_hash(path: Path) -> str:

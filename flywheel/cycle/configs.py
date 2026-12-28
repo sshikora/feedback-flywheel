@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from flywheel.cycle.config import CycleConfig
+from flywheel.cycle.config import LanguagePlan
 
 BASE_ID = "modal/qwen3.5-9b"
 
@@ -34,10 +34,10 @@ def model_id(run: str) -> str:
     return f"flywheel/{run}"
 
 
-def opponent(config: CycleConfig, against: str | None) -> tuple[str, str]:
+def opponent(plan: LanguagePlan, against: str | None) -> tuple[str, str]:
     """The id and weights of the version a run must beat."""
     if against is None:
-        return BASE_ID, config.run.base_weights
+        return BASE_ID, plan.config.run.base_weights
     return model_id(against), f"run:{against}"
 
 
@@ -45,8 +45,8 @@ def _string(value: str) -> str:
     return json.dumps(value)
 
 
-def run_toml(config: CycleConfig, name: str, dataset: str) -> str:
-    template, hp, gate = config.run, config.run.hyperparameters, config.run.gate
+def run_toml(plan: LanguagePlan, name: str, dataset: str) -> str:
+    template, hp, gate = plan.config.run, plan.config.run.hyperparameters, plan.gate
     human = (
         _string(gate.human_check)
         if isinstance(gate.human_check, str)
@@ -55,7 +55,8 @@ def run_toml(config: CycleConfig, name: str, dataset: str) -> str:
     lines = [
         "# Written by flywheel cycle before training. Do not edit: the registry holds its hash.",
         f"name = {_string(name)}",
-        f"description = {_string(template.description)}",
+        f"language = {_string(plan.code)}",
+        f"description = {_string(plan.description)}",
         f"base_model = {_string(template.base_model)}",
         'method = "sft"',
         f"dataset = {_string(dataset)}",
@@ -78,9 +79,9 @@ def run_toml(config: CycleConfig, name: str, dataset: str) -> str:
     return "\n".join(lines)
 
 
-def eval_toml(config: CycleConfig, name: str, against: str | None, eval_set: str) -> str:
-    rival, weights = opponent(config, against)
-    evaluation = config.evaluation
+def eval_toml(plan: LanguagePlan, name: str, against: str | None, eval_set: str) -> str:
+    rival, weights = opponent(plan, against)
+    evaluation = plan.config.evaluation
     lines = [
         "# Written by flywheel cycle: the new run against the version it must beat.",
         f"name = {_string(f'{name}-on-{eval_set}')}",
@@ -128,10 +129,10 @@ def write_once(path: Path, text: str) -> None:
 
 
 def write_all(
-    root: Path, config: CycleConfig, name: str, dataset: str, against: str | None
+    root: Path, plan: LanguagePlan, name: str, dataset: str, against: str | None
 ) -> RunPaths:
     paths = RunPaths.under(root, name)
-    write_once(paths.run, run_toml(config, name, dataset))
-    write_once(paths.eval, eval_toml(config, name, against, config.evaluation.eval_set))
-    write_once(paths.guard, eval_toml(config, name, against, config.run.gate.guard_set))
+    write_once(paths.run, run_toml(plan, name, dataset))
+    write_once(paths.eval, eval_toml(plan, name, against, plan.eval_set))
+    write_once(paths.guard, eval_toml(plan, name, against, plan.gate.guard_set))
     return paths

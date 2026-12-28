@@ -1,0 +1,46 @@
+# Cebuano, the first language. See docs/decisions/0011 to 0024.
+
+code = "ceb"
+name = "Cebuano"
+flores = "ceb_Latn"
+status = "live"
+# Data from before languages were config (docs/decisions/0025) is Cebuano's: the
+# registry's models, the cycle's state and spending, teacher translations and imported
+# corpora. Until the shared adapter endpoint (0025, step 4), the live endpoint serves
+# this language's merged model.
+first = true
+
+[cycle]
+# When the app's privacy page began naming Together AI as the training provider, in
+# UTC: the deploy of ai-translation-app PR #39 finished at 07:02:11. Only votes cast
+# from then on may train.
+training_from = 2026-12-25T07:03:00Z
+human_check = "after"        # go live on the automated checks, then a blind audit can roll it back
+name_prefix = "qwen3.5-9b-sft-cycle"   # the names the cycle used before 0025
+
+# Human-translated corpora that passed the license and origin check in
+# docs/decisions/0015, each pinned by hash.
+
+[corpora.tatoeba]
+opus_name = "Tatoeba"
+version = "v2026-07-08"
+released = 2026-07-08T00:00:00Z
+sha256 = "6a57dba2cb15cd4147d8e86f3a05ac077dea48aa7213e0c3a8139614bda6f580"
+license = "CC BY 2.0 FR"
+attribution = "Sentences and translations by the contributors to tatoeba.org."
+
+[corpora.translatewiki]
+opus_name = "translatewiki"
+version = "v2026-07-01"
+released = 2026-07-01T00:00:00Z
+sha256 = "6e8dc56b4a0b12d1b14582c2a5211636f95c99d31719f38dca542144ff8ca7b3"
+license = "CC BY 3.0"
+attribution = "Interface translations by the translators at translatewiki.net."
+
+[corpora.bible-uedin]
+opus_name = "bible-uedin"
+version = "v1"
+released = 2019-08-09T00:00:00Z
+sha256 = "d1961077237513281df997aeff87e25b40a48f957349fa2e2bc4696764a4b788"
+license = "CC0 1.0; the King James Version, World English Bible and 1917 Ang Biblia texts are in the public domain"
+attribution = "Aligned by Christodouloupoulos and Steedman (2015), A massively parallel corpus: the Bible in 100 languages."

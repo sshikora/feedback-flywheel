@@ -21,7 +21,7 @@ def answered(output: str | None = "Alas singko ko mibangon.") -> dict:
 
 
 def test_a_teacher_answer_becomes_a_synthetic_event():
-    (event,) = teacher.to_events([TEXT], answered())
+    (event,) = teacher.to_events([TEXT], answered(), "ceb")
     assert event.id == f"teacher:{teacher.TEACHER}:{TEXT.id}"
     assert (event.source, event.origin) == ("teacher-tatoeba", "synthetic")
     assert (event.input.text, event.chosen_output) == (TEXT.text, "Alas singko ko mibangon.")
@@ -33,12 +33,12 @@ def test_a_teacher_answer_becomes_a_synthetic_event():
 
 
 def test_failed_or_missing_answers_make_no_event():
-    assert teacher.to_events([TEXT], answered(None)) == []
-    assert teacher.to_events([TEXT], {}) == []
+    assert teacher.to_events([TEXT], answered(None), "ceb") == []
+    assert teacher.to_events([TEXT], {}, "ceb") == []
 
 
 def test_the_prompt_is_the_apps_with_english_named():
-    assert teacher.prompt(TEXT) == (
+    assert teacher.prompt(TEXT, "ceb") == (
         "Translate the following text from English to Cebuano. Return only the translated "
         "text with no explanation or commentary.\n\nI woke up at five."
     )
@@ -46,8 +46,8 @@ def test_the_prompt_is_the_apps_with_english_named():
 
 def test_the_estimate_grows_with_the_text():
     longer = TEXT.model_copy(update={"text": TEXT.text * 10})
-    assert 0 < teacher.estimate_usd([TEXT]) < teacher.estimate_usd([longer])
-    assert teacher.estimate_usd([TEXT, TEXT]) == 2 * teacher.estimate_usd([TEXT])
+    assert 0 < teacher.estimate_usd([TEXT], "ceb") < teacher.estimate_usd([longer], "ceb")
+    assert teacher.estimate_usd([TEXT, TEXT], "ceb") == 2 * teacher.estimate_usd([TEXT], "ceb")
 
 
 def test_licenses_credit_the_source_text_and_the_teacher():

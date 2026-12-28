@@ -1,0 +1,13 @@
+# Settings every target language starts with (docs/decisions/0025). A language's own
+# file, such as ceb.toml, overrides any of them.
+
+source = "en"                # the language the app's house model translates from
+
+[cycle]
+min_new_votes = 200          # votes cleared for training that the live version never saw
+monthly_usd = 25.0           # this language's cap, inside the shared budget in configs/cycle.toml
+min_judge_win_rate = 0.55
+human_check = true           # a speaker checks each version before release, until the
+                             # language's judge is shown to agree with its speakers
+# training_from: when the app's privacy page began covering this language. Without it,
+# none of its votes may train.

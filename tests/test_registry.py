@@ -15,6 +15,7 @@ DIGEST = "ab" * 32
 def record(model_id: str = "v1", **overrides) -> ModelRecord:
     fields = {
         "id": model_id,
+        "language": "ceb",
         "base_model": "Qwen/Qwen3.5-9B",
         "method": "sft",
         "dataset_hash": DIGEST,
@@ -112,13 +113,13 @@ def test_a_failed_gate_holds_the_model_and_keeps_the_evidence(registry):
 
 
 def test_one_model_is_live_and_a_new_challenger_retires_it(registry):
-    assert registry.live() is None
+    assert registry.live("ceb") is None
     registry.register(record("v1"))
     registry.transition("v1", "challenger", "passed the gate", {"judge_win_rate": 0.61})
     registry.transition("v1", "champion", "met the vote target", {"votes": 200})
     registry.register(record("v2", start_from="v1"))
     registry.transition("v2", "challenger", "beat v1 at the gate", {})
-    assert registry.live().id == "v2"
+    assert registry.live("ceb").id == "v2"
     assert registry.get("v1").status == "retired"
     assert registry.history("v1")[-1].reason == "replaced by v2"
 
@@ -130,7 +131,7 @@ def test_a_failed_audit_rolls_back_to_the_version_it_replaced(registry):
     registry.transition("v2", "challenger", "passed the gate", {})
     restored = registry.rollback("v2", "audit failed: human", {"round": "a1"})
     assert restored is not None and restored.id == "v1"
-    assert registry.live().id == "v1"
+    assert registry.live("ceb").id == "v1"
     assert registry.get("v2").status == "retired"
     assert registry.history("v1")[-1].reason == "restored after v2: audit failed: human"
     with pytest.raises(ValueError, match="not live"):
@@ -141,14 +142,14 @@ def test_rolling_back_the_first_live_version_leaves_none(registry):
     registry.register(record("v1"))
     registry.transition("v1", "challenger", "passed the gate", {})
     assert registry.rollback("v1", "audit failed: human", {}) is None
-    assert registry.live() is None
+    assert registry.live("ceb") is None
 
 
 def test_details_can_be_filled_in_but_status_cannot(registry):
     registry.register(record())
     updated = registry.update("v1", eval_report="data/runs/v1/report.json", cost_usd=5.1)
     assert (updated.eval_report, registry.get("v1").cost_usd) == ("data/runs/v1/report.json", 5.1)
-    with pytest.raises(ValueError, match="transition or hold"):
+    with pytest.raises(ValueError, match="go through transition"):
         registry.update("v1", status="champion")
 
 

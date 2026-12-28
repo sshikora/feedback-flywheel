@@ -3,9 +3,10 @@
 History is append-only. Status moves only along allowed transitions, and every
 move, including a hold that leaves the status unchanged, is written with its
 evidence. The one exception is a rollback after a failed audit, which brings
-back the version a failed one replaced. At most one model is live. When a new
-version goes live as challenger, the version it replaces is retired in the same
-transaction.
+back the version a failed one replaced. Each model translates into one language,
+and at most one model per language is live. When a new version goes live as
+challenger, the live version for the same language is retired in the same
+transaction, and no other language's is touched.
 """
 
 import json
@@ -40,12 +41,52 @@ CREATE TABLE IF NOT EXISTS history (
 """
 
 
+class NeedsMigration(RuntimeError):
+    """The registry holds models from before each record named its language."""
+
+
 class Registry:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path)
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(_SCHEMA)
+        if self.unlabeled():
+            self._db.close()
+            raise NeedsMigration(
+                f"{path} has models with no language; run `flywheel migrate` first"
+            )
+
+    def unlabeled(self) -> list[str]:
+        """Models registered before records named their language."""
+        rows = self._db.execute(
+            "SELECT id FROM models WHERE json_extract(record, '$.language') IS NULL ORDER BY id"
+        )
+        return [model_id for (model_id,) in rows]
+
+    @classmethod
+    def label(cls, path: Path, language: str) -> list[str]:
+        """Give every model with no language this one, in one transaction. Returns their ids.
+
+        For the migration in decision 0025: every model registered before it
+        translates into the first language.
+        """
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                rows = db.execute(
+                    "SELECT id, record FROM models "
+                    "WHERE json_extract(record, '$.language') IS NULL ORDER BY id"
+                ).fetchall()
+                for model_id, raw in rows:
+                    record = ModelRecord.model_validate(json.loads(raw) | {"language": language})
+                    db.execute(
+                        "UPDATE models SET record = ? WHERE id = ?",
+                        (record.model_dump_json(), model_id),
+                    )
+        finally:
+            db.close()
+        return [model_id for model_id, _ in rows]
 
     def close(self) -> None:
         self._db.close()
@@ -69,24 +110,33 @@ class Registry:
             raise KeyError(model_id)
         return ModelRecord.model_validate_json(row)
 
-    def models(self, status: Status | None = None) -> list[ModelRecord]:
+    def models(
+        self, status: Status | None = None, language: str | None = None
+    ) -> list[ModelRecord]:
         query = "SELECT record FROM models"
         rows = (
             self._db.execute(query + " WHERE status = ? ORDER BY id", (status,))
             if status
             else self._db.execute(query + " ORDER BY id")
         )
-        return [ModelRecord.model_validate_json(record) for (record,) in rows]
+        found = [ModelRecord.model_validate_json(record) for (record,) in rows]
+        return [m for m in found if language is None or m.language == language]
 
-    def live(self) -> ModelRecord | None:
-        """The version a new candidate must beat. None until one passes the gate."""
-        live = [m for m in self.models() if m.status in LIVE]
+    def live(self, language: str) -> ModelRecord | None:
+        """The language's version a new candidate must beat. None until one passes the gate."""
+        live = [m for m in self.models(language=language) if m.status in LIVE]
+        if len(live) > 1:
+            raise RuntimeError(f"{language} has {len(live)} live versions: {[m.id for m in live]}")
         return live[0] if live else None
+
+    def languages(self) -> list[str]:
+        """Every language with a registered model."""
+        return sorted({m.language for m in self.models()})
 
     def update(self, model_id: str, **fields: Any) -> ModelRecord:
         """Fill in what is known after registration, such as the eval report or the cost."""
-        if "status" in fields or "id" in fields:
-            raise ValueError("status changes go through transition or hold")
+        if "status" in fields or "id" in fields or "language" in fields:
+            raise ValueError("id and language are fixed; status changes go through transition")
         record = self.get(model_id).model_copy(update=fields)
         ModelRecord.model_validate(record.model_dump())
         with self._transaction():
@@ -101,7 +151,7 @@ class Registry:
         record = self.get(model_id)
         if to not in ALLOWED[record.status]:
             raise ValueError(f"{model_id} cannot move from {record.status} to {to}")
-        replaced = self.live() if to == "challenger" else None
+        replaced = self.live(record.language) if to == "challenger" else None
         with self._transaction():
             if replaced is not None:
                 self._set_status(replaced, "retired")

@@ -456,7 +456,7 @@ def teacher_pairs(corpus: str, count: int) -> list:
         )
         for n, text in enumerate(texts)
     }
-    return teaching.to_events(texts, answers)
+    return teaching.to_events(texts, answers, "ceb")
 
 
 class TestSampleSheet:

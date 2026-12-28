@@ -21,9 +21,14 @@ from typing import Any
 
 import modal
 
+from flywheel import languages
 from flywheel.evals.modal_host import GPU, L4_USD_PER_HOUR, MAX_NUM_SEQS, WEIGHTS, volume
 
 WEIGHTS_KEY = os.environ.get("FLYWHEEL_SERVE_WEIGHTS", "qwen3.5-9b-sft-teacher-1")
+# The language the weights translate into, for the warm-up requests. The deploy sets it
+# from the registry; the cold-start test leaves it to the first language.
+LANGUAGE = os.environ.get("FLYWHEEL_SERVE_LANGUAGE") or languages.load().first().code
+LANGUAGES_DIR = "/root/configs/languages"  # for the prompt's language names
 # The cold-start test deploys its own app, so it can never replace the live one.
 LIVE = os.environ.get("FLYWHEEL_SERVE_MODE", "live") == "live"
 APP_NAME = "flywheel-serve" if LIVE else "flywheel-serve-test"
@@ -53,8 +58,11 @@ image = (
             # the deploy made: which app, and which weights.
             "FLYWHEEL_SERVE_MODE": "live" if LIVE else "test",
             "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY,
+            "FLYWHEEL_SERVE_LANGUAGE": LANGUAGE,
+            languages.ENV: LANGUAGES_DIR,
         }
     )
+    .add_local_dir(languages.directory(), LANGUAGES_DIR)
     .add_local_python_source("flywheel")
 )
 app = modal.App(APP_NAME)
@@ -139,12 +147,15 @@ def _warm_up(model: str = SERVED_NAME) -> float:
     from flywheel.evals.modal_host import SAMPLING
     from flywheel.prompts import translation_prompt
 
+    source = languages.load().target(LANGUAGE).source
     started = time.monotonic()
     for text in WARM_UP_TEXTS:
         body = json.dumps(
             {
                 "model": model,
-                "messages": [{"role": "user", "content": translation_prompt(text, "ceb", "en")}],
+                "messages": [
+                    {"role": "user", "content": translation_prompt(text, LANGUAGE, source)}
+                ],
                 "max_tokens": 128,
                 "chat_template_kwargs": {"enable_thinking": False},
                 **SAMPLING,
@@ -308,7 +319,14 @@ if not LIVE:
     driver_image = (
         modal.Image.debian_slim(python_version="3.12")
         .uv_pip_install("httpx==0.28.1")
-        .env({"FLYWHEEL_SERVE_MODE": "test", "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY})
+        .env(
+            {
+                "FLYWHEEL_SERVE_MODE": "test",
+                "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY,
+                languages.ENV: LANGUAGES_DIR,
+            }
+        )
+        .add_local_dir(languages.directory(), LANGUAGES_DIR)
         .add_local_python_source("flywheel")
     )
 

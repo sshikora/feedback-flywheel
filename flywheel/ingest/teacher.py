@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from flywheel import languages
 from flywheel.evals import translate as translating
 from flywheel.ingest import sources
 from flywheel.prompts import translation_prompt
@@ -32,7 +33,6 @@ from flywheel.schema import (
 
 TEACHER = "deepseek/deepseek-v4.1-flash-1017"
 TEACHER_NAME = "DeepSeek V4.1 Flash"
-SRC, TGT = "en", "ceb"
 
 DEEPSEEK_URL = "https://api.deepseek.com"
 API_MODEL = "deepseek-flash"  # DeepSeek's name for V4.1 Flash 1017 on 2026-11-20
@@ -45,23 +45,26 @@ USD_PER_OUTPUT_TOKEN = 1.20e-6
 # Weekdays, in UTC. DeepSeek also bills Chinese public holidays off-peak, which this
 # ignores, so a holiday is charged here at the higher rate.
 PEAK_HOURS = (range(1, 4), range(6, 10))
-CHARS_PER_TOKEN = 4  # rough, for English and Cebuano alike
-OUTPUT_CHARS_PER_INPUT_CHAR = 1.5  # Cebuano runs longer than English, with room to spare
+CHARS_PER_TOKEN = 4  # rough, for English and for Latin-script targets
+# Cebuano runs longer than English; 1.5 leaves room to spare. A language that runs
+# longer still makes the estimate low, and the spending cap still holds.
+OUTPUT_CHARS_PER_INPUT_CHAR = 1.5
 
 
-def prompt(text: SourceText) -> str:
-    return translation_prompt(text.text, TGT, SRC)
+def prompt(text: SourceText, tgt: str) -> str:
+    """The app's prompt for this text into `tgt`, from the language it is translated from."""
+    return translation_prompt(text.text, tgt, languages.load().target(tgt).source)
 
 
 def source_name(corpus: str) -> str:
     return f"teacher-{corpus}"
 
 
-def estimate_usd(texts: Iterable[SourceText]) -> float:
+def estimate_usd(texts: Iterable[SourceText], tgt: str) -> float:
     """An upper bound on what translating these texts costs."""
     total = 0.0
     for text in texts:
-        input_tokens = len(prompt(text)) / CHARS_PER_TOKEN
+        input_tokens = len(prompt(text, tgt)) / CHARS_PER_TOKEN
         output_tokens = len(text.text) * OUTPUT_CHARS_PER_INPUT_CHAR / CHARS_PER_TOKEN
         total += input_tokens * USD_PER_INPUT_TOKEN + output_tokens * USD_PER_OUTPUT_TOKEN
     return total
@@ -120,9 +123,10 @@ class DeepSeek:
 
 
 def to_events(
-    texts: Iterable[SourceText], records: dict[tuple[str, str], TranslationRecord]
+    texts: Iterable[SourceText], records: dict[tuple[str, str], TranslationRecord], tgt: str
 ) -> list[FeedbackEvent]:
     """One event per answered text. Each is dated by its source, so rebuilding changes nothing."""
+    src = languages.load().target(tgt).source
     events = []
     for text in texts:
         record = records.get((TEACHER, text.id))
@@ -130,11 +134,11 @@ def to_events(
             continue
         events.append(
             FeedbackEvent(
-                id=f"teacher:{TEACHER}:{text.id}",
+                id=event_id(text, tgt),
                 source=source_name(text.corpus),
                 origin="synthetic",
                 created_at=sources.source(text.corpus).released,
-                input=TranslationInput(text=text.text, src_lang=SRC, tgt_lang=TGT),
+                input=TranslationInput(text=text.text, src_lang=src, tgt_lang=tgt),
                 candidates=[Candidate(label="teacher", model_id=TEACHER, output=record.output)],
                 signal=TeacherSignal(chosen=[TEACHER]),
                 context=EventContext(blind=True),
@@ -142,6 +146,12 @@ def to_events(
             )
         )
     return events
+
+
+def event_id(text: SourceText, tgt: str) -> str:
+    """The first language keeps the ids it had before languages were config."""
+    base = f"teacher:{TEACHER}:{text.id}"
+    return base if languages.load().first().code == tgt else f"{base}:{tgt}"
 
 
 def licenses(event_sources: dict[str, int]) -> dict[str, dict[str, str]]:

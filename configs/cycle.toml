@@ -1,22 +1,15 @@
-# flywheel cycle: when to train a new version, how much it may spend, and the gate
-# every new version must pass. See docs/decisions/0023.
-
-# When the app's privacy page began naming Together AI as the training provider, in
-# UTC: the deploy of ai-translation-app PR #39 finished at 07:02:11. Only votes cast
-# from then on may train.
-training_from = 2026-12-25T07:03:00Z
-
-[trigger]
-min_new_votes = 200          # votes cleared for training that the live version never saw
-target_language = "ceb"
+# flywheel cycle: what every language's cycle shares. See docs/decisions/0023 and 0025.
+# What differs by language, such as when its votes may train, its trigger, its cap and
+# its gate, is in configs/languages.
 
 [budget]
-monthly_usd = 25.0           # everything the cycle spends in a calendar month, in UTC
+monthly_usd = 25.0           # everything the cycle spends in a calendar month, in UTC, on every language
 eval_usd = 3.0               # set aside per run for Modal, the judge and serving setup
 
 [run]
-name_prefix = "qwen3.5-9b-sft-cycle"
-description = "English to Cebuano translation, LoRA SFT on the curated pairs and the votes cleared for training when the run started."
+name_prefix = "qwen3.5-9b-sft-cycle"   # a language's runs are <prefix>-<code>-<n>, unless its file names a prefix
+# {source} and {target} are the language names.
+description = "{source} to {target} translation, LoRA SFT on the curated pairs and the votes cleared for training when the run started."
 base_model = "Qwen/Qwen3.5-9B"
 base_weights = "hf:Qwen/Qwen3.5-9B"
 seed = 1
@@ -29,13 +22,7 @@ batch_size = 8
 lora_rank = 64
 lora_alpha = 128
 
-[run.gate]
-min_judge_win_rate = 0.55
-guard_set = "flores200-dev-en-ceb"
-human_check = "after"        # go live on the automated checks, then a blind audit can roll it back
-
-[evaluation]
-eval_set = "flores200-devtest-en-ceb"
+[evaluation]                 # on FLORES-200 devtest; the gate's guard set is dev
 judge_sentences = 200
 audit_sentences = 50         # sentences in each audit sheet, both versions blind on each
 max_cost_usd = 2.0

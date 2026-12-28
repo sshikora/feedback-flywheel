@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Proposed, 2026-12-27. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work, and needs his approval before any of it is built.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Step 1 is built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -33,8 +33,7 @@ Human-translated corpora aren't needed. Cebuano's model gained 8.5 chrF++ from t
 1. **A language is a config file.** `configs/languages/<code>.toml` holds:
    - the app's code, the FLORES code and the name
    - a status: `onboarding`, `live` or `paused`
-   - the teacher
-   - any corpora reviewed for it
+   - any corpora reviewed for it, each pinned by hash
    - its gate thresholds and monthly cap, which default to `configs/languages/default.toml`
 
    No language code appears in Python. Cebuano's file records what it already uses.
@@ -116,11 +115,18 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
 - **One model trained on every language.** One adapter fits one GPU just as well, but a regression in one language would hold back every other, and the gate and rollback would stop working per language.
 - **A merged model per language.** Cost grows with each language (`0022`).
 
-**Open questions for Seth:**
-- **The headroom rule.** The proposal is that the base model must be at least 5 chrF++ below the best app model on FLORES devtest. Cebuano's gap was 16 points.
-- **The judge agreement level** below which every version keeps the check before release.
-- **How the budget is shared** when two languages want to train in the same month: first come, or a fixed cap each.
-- **Paying raters.** Whether raters are volunteers or paid is a budget question outside the software. The app supports either.
+**The open questions, answered with the defaults.** Seth approved the proposal and these defaults on 2026-12-27.
+- **The headroom rule.** The base model must be at least 5 chrF++ below the best app model on FLORES devtest, or the language stops with a report. Cebuano's gap was 16 points. Step 3 builds it.
+- **The judge agreement level.** On the pairs where a speaker's adequacy scores differ, the judge must pick the same side at least 75% of the time, over at least 30 such pairs. Below that, or with fewer pairs, every version of the language keeps the check before release. No language has been measured this way yet, so the level is set here, before any is, and changes only by an edit to this record. Step 3 builds it.
+- **How the budget is shared.** First come, first served inside the shared $25 a month, with each language held to its own cap. The cap defaults to the whole budget, and it comes down in a language's file when a second language goes live.
+- **Paying raters.** Volunteers for now. Paying is a budget question outside the software, and the app supports either.
+
+**Step 1, as built.**
+- `configs/languages/` has `default.toml`, `en.toml` for the source and `ceb.toml`. Cebuano's file holds what the cycle used before: its `training_from`, its audit after release, its run names and the three corpora from `0015`. A no-spend pass on a copy of the data built the same curated set and the same snapshot as before, teacher-1's.
+- The registry gives each model a language, `live(language)` holds per language, and a promotion or rollback in one language leaves every other language's live model as it was. Tests show it with a second language.
+- Each language has its own cycle state and its own pass. The ledger records the language, and each language's cap sits inside the shared budget. One scan of the app's table covers every live language.
+- Data from before 0025 belongs to the first language. `flywheel migrate` moves it into that language's places once: imported events and teacher answers into a folder per language, the cycle's state, and a language on each ledger entry and model. Commands that write per-language data refuse to run before it. The job on Modal runs it before each pass.
+- Two things wait for step 4. The endpoint serves one merged model, so only the first language's models can be deployed, and a failed audit in another language changes only the registry. The teacher stays shared by every language until one needs a different teacher.
 
 **Consequences.**
 - Steps 1 to 4 are mostly plumbing with tests, and change nothing users see for Cebuano until the endpoint moves to adapters.

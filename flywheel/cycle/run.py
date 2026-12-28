@@ -7,7 +7,8 @@ still training just records that and stops, and the next run carries on. A step
 that would spend money runs only with `spend` set, and only inside the budget.
 
 The steps themselves are passed in, so this module holds the order and the
-rules, and the command line supplies the real work.
+rules, and the command line supplies the real work. Each language has its own
+state, and its own pass, one language after another.
 """
 
 from collections.abc import Callable
@@ -70,16 +71,22 @@ class Steps:
     write_audit: Callable[[str], Path]
     audit_done: Callable[[str], bool]
     spent_this_month: Callable[[], float]
+    """On every language, against the shared budget."""
     record_spend: Callable[[str, str, float], None]
+    spent_on_language: Callable[[], float] = lambda: 0.0
+    """On this language, against its own cap."""
 
 
 @dataclass
 class Settings:
     min_new_votes: int
     monthly_usd: float
+    """The budget every language shares."""
     eval_usd: float
     spend: bool
     messages: list[str] = field(default_factory=list)
+    language_usd: float | None = None
+    """This language's cap inside the shared budget. None: only the shared budget."""
 
 
 def advance(state_path: Path, steps: Steps, settings: Settings) -> CycleState:
@@ -158,6 +165,15 @@ def _start_run(
     if left < settings.eval_usd:
         say(f"${spent:.2f} of ${settings.monthly_usd:.2f} spent this month; waiting for next month")
         return False
+    if settings.language_usd is not None:
+        here = steps.spent_on_language()
+        left = min(left, settings.language_usd - here)
+        if left < settings.eval_usd:
+            say(
+                f"${here:.2f} of this language's ${settings.language_usd:.2f} spent this month; "
+                "waiting for next month"
+            )
+            return False
     if not settings.spend:
         say(f"{new} new votes; a run would start here with spending allowed")
         return False

@@ -5,6 +5,12 @@
       "title": "Id",
       "type": "string"
     },
+    "language": {
+      "description": "The code of the language it translates into.",
+      "pattern": "^[a-z]{2,3}$",
+      "title": "Language",
+      "type": "string"
+    },
     "base_model": {
       "title": "Base Model",
       "type": "string"
@@ -106,6 +112,7 @@
   },
   "required": [
     "id",
+    "language",
     "base_model",
     "method",
     "dataset_hash",

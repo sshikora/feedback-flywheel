@@ -1,0 +1,6 @@
+# English: the source language. Its text is shared by every target language.
+
+code = "en"
+name = "English"
+flores = "eng_Latn"
+status = "source"

@@ -19,7 +19,7 @@ import anthropic
 from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
 from anthropic.types.messages.batch_create_params import Request
 
-from flywheel.prompts import LANGUAGE_NAMES
+from flywheel import languages
 from flywheel.schema import EvalSegment, JudgeVerdict
 from flywheel.storage import read_jsonl, write_json
 
@@ -66,8 +66,8 @@ def choose_segments(segments: Iterable[EvalSegment], count: int, seed: str) -> l
 
 
 def build_prompt(comparison: Comparison) -> str:
-    source = LANGUAGE_NAMES[comparison.segment.src_lang]
-    target = LANGUAGE_NAMES[comparison.segment.tgt_lang]
+    source = languages.name(comparison.segment.src_lang)
+    target = languages.name(comparison.segment.tgt_lang)
     return (
         f"Two translations from {source} to {target} follow. Decide which one a fluent "
         f"{target} speaker would prefer. Accuracy of meaning comes first, then natural "

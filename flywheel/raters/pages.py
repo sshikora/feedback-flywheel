@@ -1,0 +1,173 @@
+"""The rater app's pages: plain HTML forms that work on a phone, with no script.
+
+Every value from the store is escaped. The guide repeats docs/rating-guide.md
+with the language's name.
+"""
+
+from html import escape
+
+from flywheel.raters.store import RoundProgress, Task
+
+_STYLE = """
+body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 1rem;
+       color: #1a1a1a; background: #fafafa; }
+h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.5rem; }
+.text { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: .75rem;
+        margin: .25rem 0 1rem; white-space: pre-wrap; }
+.label { font-size: .85rem; color: #555; text-transform: uppercase; letter-spacing: .04em; }
+fieldset { border: 0; padding: 0; margin: 0 0 1rem; }
+legend { font-weight: 600; margin-bottom: .25rem; }
+.scale label { display: block; padding: .45rem .6rem; margin: .2rem 0; background: #fff;
+               border: 1px solid #ddd; border-radius: 6px; }
+.scale input { margin-right: .5rem; }
+button { font: inherit; padding: .6rem 1.4rem; border: 0; border-radius: 6px;
+         background: #1f5f99; color: #fff; }
+.progress { color: #555; font-size: .9rem; }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+td, th { border-bottom: 1px solid #ddd; padding: .35rem; text-align: left; }
+details { margin: 1rem 0; }
+"""
+
+ADEQUACY = [
+    "All of the meaning is there",
+    "Most of it, with small details lost or added",
+    "The main point is there, but something important is lost or wrong",
+    "Only fragments of the meaning are there",
+    "None of it, or a different sentence altogether",
+]
+
+
+def _fluency(language: str) -> list[str]:
+    return [
+        "A native speaker could have written it",
+        "Natural, with one or two awkward spots",
+        "Understandable, but clearly not natural",
+        "Hard to follow",
+        f"Not understandable as {language}",
+    ]
+
+
+def page(title: str, body: str) -> str:
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<meta name='robots' content='noindex'>"
+        f"<title>{escape(title)}</title><style>{_STYLE}</style></head>"
+        f"<body>{body}</body></html>"
+    )
+
+
+def guide(language: str) -> str:
+    def table(rows: list[str]) -> str:
+        cells = "".join(
+            f"<tr><td>{5 - index}</td><td>{escape(text)}</td></tr>"
+            for index, text in enumerate(rows)
+        )
+        return f"<table>{cells}</table>"
+
+    return (
+        f"<p>Each row shows an English sentence and one translation into {escape(language)}. "
+        "You won't know which system wrote it, and the same sentence comes up more than once "
+        "with different translations. Score what is on the page.</p>"
+        "<h2>Adequacy: how much of the meaning survived?</h2>"
+        f"{table(ADEQUACY)}"
+        f"<h2>Fluency: does it sound like natural {escape(language)}?</h2>"
+        f"{table(_fluency(language))}"
+        "<p>Judge the two scores separately. A sentence can sound perfectly natural and still "
+        "say the wrong thing. Some rows are checks, so you may see a translation that doesn't "
+        "match its sentence. Score those the same way. Your first reaction is usually right.</p>"
+    )
+
+
+def terms(token: str, rater_id: str, language: str) -> str:
+    body = (
+        "<h1>Before you start</h1>"
+        f"<p>Thank you for helping. You'll score translations from English into "
+        f"{escape(language)}, one at a time.</p>"
+        "<ul>"
+        "<li>The sentences are public news text. You won't see anything a person typed into "
+        "the translation app.</li>"
+        "<li>Your scores decide whether a new version of a translation model stays live at "
+        "translate.moretosay.org. They may be published as totals and averages, never with "
+        "your name.</li>"
+        "<li>Scores in these rounds measure models. They aren't used to train them.</li>"
+        f"<li>Your name and email aren't asked for or kept. Here you are {escape(rater_id)}. "
+        "Anyone with your link can score as you, so keep it to yourself.</li>"
+        "<li>You can stop at any time. Ask the person who invited you if you'd like your scores "
+        "removed.</li>"
+        "</ul>"
+        f"<details open><summary>How to score</summary>{guide(language)}</details>"
+        f"<form method='post' action='/r/{escape(token)}/terms'>"
+        "<button type='submit'>I agree, start scoring</button></form>"
+    )
+    return page("Before you start", body)
+
+
+def _scale(name: str, labels: list[str]) -> str:
+    options = "".join(
+        f"<label><input type='radio' name='{name}' value='{5 - index}' required> "
+        f"<strong>{5 - index}</strong> {escape(text)}</label>"
+        for index, text in enumerate(labels)
+    )
+    return f"<div class='scale'>{options}</div>"
+
+
+def task(token: str, item: Task, language: str) -> str:
+    action = f"/r/{escape(token)}/score/{escape(item.round)}/{escape(item.row)}"
+    body = (
+        f"<p class='progress'>{item.done + 1} of {item.total}</p>"
+        "<div class='label'>English</div>"
+        f"<div class='text' lang='en'>{escape(item.source)}</div>"
+        f"<div class='label'>{escape(language)}</div>"
+        f"<div class='text'>{escape(item.translation)}</div>"
+        f"<form method='post' action='{action}'>"
+        "<fieldset><legend>Adequacy: how much of the meaning survived?</legend>"
+        f"{_scale('adequacy', ADEQUACY)}</fieldset>"
+        f"<fieldset><legend>Fluency: does it sound like natural {escape(language)}?</legend>"
+        f"{_scale('fluency', _fluency(language))}</fieldset>"
+        "<button type='submit'>Next</button></form>"
+        f"<details><summary>How to score</summary>{guide(language)}</details>"
+    )
+    return page(f"{item.done + 1} of {item.total}", body)
+
+
+def done() -> str:
+    return page(
+        "All done",
+        "<h1>All done, thank you</h1><p>There is nothing left to score right now. "
+        "Keep this link: when a new round opens, it will be here.</p>",
+    )
+
+
+def unknown() -> str:
+    return page(
+        "Link not recognized",
+        "<h1>This link isn't recognized</h1><p>It may have been turned off. "
+        "Ask the person who invited you for a new one.</p>",
+    )
+
+
+def admin(rounds: list[RoundProgress]) -> str:
+    def rate(value: float | None) -> str:
+        return "no checks yet" if value is None else f"{value:.0%}"
+
+    rows = "".join(
+        "<tr>"
+        f"<td>{escape(r.name)}</td><td>{escape(r.language)}</td><td>{escape(r.purpose)}</td>"
+        f"<td>{'closed' if r.closed else 'open'}</td><td>{r.rows}</td>"
+        "<td>"
+        + (
+            "<br>".join(
+                f"{escape(rater)}: {count} of {r.rows}, checks {rate(r.check_pass.get(rater))}"
+                for rater, count in r.by_rater.items()
+            )
+            or "not started"
+        )
+        + "</td></tr>"
+        for r in rounds
+    )
+    body = (
+        "<h1>Rating rounds</h1><table><tr><th>Round</th><th>Language</th><th>Purpose</th>"
+        f"<th>Status</th><th>Rows</th><th>Raters</th></tr>{rows}</table>"
+    )
+    return page("Rating rounds", body)

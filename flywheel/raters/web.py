@@ -1,0 +1,88 @@
+"""The rater app's two web apps: one for raters, one for the operator.
+
+Raters reach theirs through a private link, /r/<token>. The operator's shows
+progress only, and is served behind Modal's proxy auth. Neither has routes for
+events, models or the registry.
+"""
+
+from collections.abc import Callable
+from contextlib import suppress
+from typing import Annotated
+
+from fastapi import FastAPI, Form, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.middleware.base import RequestResponseEndpoint
+
+from flywheel.raters import pages
+from flywheel.raters.store import RaterStore
+
+# The token is in the path, so no page may send it on as a referrer.
+_HEADERS = {
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+
+Score = Annotated[int, Form(ge=1, le=5)]
+
+
+def _secure(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        response.headers.update(_HEADERS)
+        return response
+
+
+def rater_app(store: RaterStore, language_name: Callable[[str], str]) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    _secure(app)
+
+    def html(text: str, status: int = 200) -> HTMLResponse:
+        return HTMLResponse(text, status_code=status)
+
+    @app.get("/r/{token}")
+    def home(token: str) -> Response:
+        rater = store.rater(token)
+        if rater is None:
+            return html(pages.unknown(), 404)
+        language = language_name(rater.language)
+        if not rater.accepted_terms:
+            return html(pages.terms(token, rater.id, language))
+        item = store.next_task(rater)
+        return html(pages.done() if item is None else pages.task(token, item, language))
+
+    @app.post("/r/{token}/terms")
+    def accept(token: str) -> Response:
+        rater = store.rater(token)
+        if rater is None:
+            return html(pages.unknown(), 404)
+        store.accept_terms(rater.id)
+        return RedirectResponse(f"/r/{token}", status_code=303)
+
+    @app.post("/r/{token}/score/{round_name}/{row}")
+    def score(token: str, round_name: str, row: str, adequacy: Score, fluency: Score) -> Response:
+        rater = store.rater(token)
+        if rater is None:
+            return html(pages.unknown(), 404)
+        if not rater.accepted_terms:
+            return RedirectResponse(f"/r/{token}", status_code=303)
+        # A closed round or a stale page: show whatever is next.
+        with suppress(KeyError):
+            store.submit(rater, round_name, row, adequacy, fluency)
+        return RedirectResponse(f"/r/{token}", status_code=303)
+
+    return app
+
+
+def admin_app(store: RaterStore) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    _secure(app)
+
+    @app.get("/")
+    def rounds() -> HTMLResponse:
+        return HTMLResponse(pages.admin(store.progress()))
+
+    return app

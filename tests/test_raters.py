@@ -152,7 +152,7 @@ def test_a_rater_accepts_the_terms_then_scores_one_row_at_a_time(store, web):
     _, token = store.invite("ceb")
     first = web.get(f"/r/{token}")
     assert "Before you start" in first.text and "ceb-rater-1" in first.text
-    assert "aren't used to train" in first.text
+    assert "stay out of training" in first.text
     assert first.headers["Referrer-Policy"] == "no-referrer"
     assert "noindex" in first.headers["X-Robots-Tag"]
 

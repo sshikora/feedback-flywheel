@@ -135,7 +135,7 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
 - **Raters.** `flywheel raters invite <code>` makes a pseudonymous rater and a private link, shown once.
   - The app keeps only the token's hash.
   - A rater accepts the terms before the first row, then scores one row at a time on a page that works on a phone, with the guide on every page.
-  - The terms say these rounds measure models and don't train them. They need a new version before corrections or picks.
+  - The terms say how scores improve the models (which version people get, the teacher check, the judge's agreement) and that test-round scores stay out of training. They need a new version before corrections or picks train anything.
 - **Blinding.** A round goes to the app as a blind sheet does: row ids, sentences and translations. The app also knows which rows are hidden checks, so the operator's page shows each rater's pass rate while the round is open. Which model wrote a row never leaves the pipeline.
 - **The audit runs in the app.**
   - When a version goes live, the daily job writes the audit sheet and key as before, and publishes the round to the app.

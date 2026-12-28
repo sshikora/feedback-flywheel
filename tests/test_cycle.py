@@ -46,7 +46,7 @@ class World:
             evaluate=call("evaluate", lambda: self.evaluated),
             gate=call("gate", lambda: self.gate),
             go_live=call("go_live"),
-            write_audit=call("audit_sheet", Path("audit.csv")),
+            write_audit=call("audit_sheet", "sheet at audit.csv"),
             audit_done=call("audit_done", lambda: self.audited),
             spent_this_month=lambda: self.spent,
             record_spend=spend,

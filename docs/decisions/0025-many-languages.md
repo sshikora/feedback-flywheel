@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Step 1 is built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 and 2 are built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -127,6 +127,23 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
 - Each language has its own cycle state and its own pass. The ledger records the language, and each language's cap sits inside the shared budget. One scan of the app's table covers every live language.
 - Data from before 0025 belongs to the first language. `flywheel migrate` moves it into that language's places once: imported events and teacher answers into a folder per language, the cycle's state, and a language on each ledger entry and model. Commands that write per-language data refuse to run before it. The job on Modal runs it before each pass.
 - Two things wait for step 4. The endpoint serves one merged model, so only the first language's models can be deployed, and a failed audit in another language changes only the registry. The teacher stays shared by every language until one needs a different teacher.
+
+**Step 2, as built.**
+- **The app.** `flywheel/raters` is a FastAPI app on Modal, `flywheel-raters`, that scales to zero.
+  - Its data is in SQLite on its own volume.
+  - One container serves the raters' pages, the operator's page and the pipeline's calls, and commits the volume after each change, so there is one writer.
+- **Raters.** `flywheel raters invite <code>` makes a pseudonymous rater and a private link, shown once.
+  - The app keeps only the token's hash.
+  - A rater accepts the terms before the first row, then scores one row at a time on a page that works on a phone, with the guide on every page.
+  - The terms say these rounds measure models and don't train them. They need a new version before corrections or picks.
+- **Blinding.** A round goes to the app as a blind sheet does: row ids, sentences and translations. The app also knows which rows are hidden checks, so the operator's page shows each rater's pass rate while the round is open. Which model wrote a row never leaves the pipeline.
+- **The audit runs in the app.**
+  - When a version goes live, the daily job writes the audit sheet and key as before, and publishes the round to the app.
+  - On each later pass it collects the scores once a rater has finished every row, joins them to the key, and runs `audit decide`. That keeps the version or rolls it back with no hand step, then closes the round.
+  - If the app isn't deployed or refuses the round, the sheet still goes out and `flywheel remote audit` works as before.
+- **The operator's page** lists every round, each rater's progress and their hidden-check pass rate, behind Modal's proxy auth. `flywheel raters status` shows the same from the command line, and `flywheel raters forget <id>` deletes a rater's scores on request.
+- **Tested.** Tests cover the store, the pages, the escaping, and the cycle publishing an audit and deciding it from the app's scores. A test deployment on Modal took a round from publish to collect through real links, and refused the operator's page without proxy auth.
+- **Left for later steps:** repeated items to measure each rater's consistency, the teacher check as a task type (step 3), and picks and corrections (step 5).
 
 **Consequences.**
 - Steps 1 to 4 are mostly plumbing with tests, and change nothing users see for Cebuano until the endpoint moves to adapters.

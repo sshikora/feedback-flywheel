@@ -135,8 +135,16 @@ deploy/cycle-setup.sh                         # once: the read-only AWS key and 
 uv run flywheel remote seed --yes             # once: copy data/ to the volume, without weights
 uv run flywheel remote deploy                 # the daily schedule
 uv run flywheel remote status                 # each language's live version and stage, the month's spending
-uv run flywheel remote sheet <name>           # the blind audit sheet for the speaker
+uv run flywheel remote sheet <name>           # the blind audit sheet, if the rater app is down
 uv run flywheel remote audit <name> <scored.csv>
+```
+
+Native speakers score in the rater app, a small FastAPI service on Modal that scales to zero ([0025](docs/decisions/0025-many-languages.md)). Each rater opens a private link, accepts the terms and scores one row at a time, blind. When a version goes live, the daily job publishes its audit to the app. Once a rater has finished it, the next pass imports the scores and keeps the version or rolls it back.
+
+```sh
+uv run flywheel raters deploy                 # once
+uv run flywheel raters invite ceb             # a private link for a new Cebuano rater, shown once
+uv run flywheel raters status                 # each round's progress and hidden-check pass rates
 ```
 
 [configs/cycle.toml](configs/cycle.toml) sets the monthly budget every language shares, and the template for each run's config, which is written and hashed before training. Each language's file sets how many new votes start its run, its cap inside the budget and its gate. Each live language gets its own pass, with its own state, and a model in the registry belongs to one language: promoting or rolling back one language's model never touches another's. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.

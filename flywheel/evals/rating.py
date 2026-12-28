@@ -2,7 +2,8 @@
 
 `export_sheet` writes rows with no model names, in an order that changes per round.
 The key that says who wrote each row stays with the operator. `import_sheet` joins
-the scores back to the models. The rater app, at M7, produces the same HumanRating records.
+the scores back to the models. The rater app (flywheel/raters) produces the same
+HumanRating records from the same rows and key.
 
 Hidden checks catch careless scoring: a reference should score well, and a reference
 for a different sentence should score badly.

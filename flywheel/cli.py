@@ -28,6 +28,7 @@ from flywheel.evals import translate as translating
 from flywheel.evals.config import EvalConfig, ModelSpec
 from flywheel.ingest import comparisons, flores, jsonl, opus, sources, teacher
 from flywheel.promote import gate
+from flywheel.raters import client as rater_client
 from flywheel.registry.card import render_card as render_model_card
 from flywheel.registry.store import NeedsMigration, Registry
 from flywheel.schema import (
@@ -796,7 +797,7 @@ def rate_export(
         str | None, typer.Option(help="Comma-separated model ids. Defaults to all of them.")
     ] = None,
     data_dir: DataDir = Path("data"),
-) -> None:
+) -> list[rating.SheetRow]:
     """Write a blind sheet for raters, and a key that stays with you.
 
     Several runs can share one sheet when they rate the same sentences, such as a
@@ -841,6 +842,7 @@ def rate_export(
     write_json(directory / "key.json", rating.key_entries(rows))
     typer.echo(f"wrote {len(rows)} rows to {directory / 'sheet.csv'}")
     typer.echo(f"Keep {directory / 'key.json'} away from raters.")
+    return rows
 
 
 @rate_app.command("sample")
@@ -1445,19 +1447,47 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
             return "pass"
         return "fail" if failed else "waiting"
 
-    def write_audit(name: str) -> Path:
+    def write_audit(name: str) -> str:
         run = paths(name)
         rival = next(m.id for m in EvalConfig.from_toml(run.eval).models if m.role == "compare")
         round_name = f"audit-{name}"
-        rate_export(round_name, [run.eval], f"{cycle_configs.model_id(name)},{rival}", data_dir)
-        return data_dir / "ratings" / round_name / "sheet.csv"
+        rows = rate_export(
+            round_name, [run.eval], f"{cycle_configs.model_id(name)},{rival}", data_dir
+        )
+        sheet = f"sheet at {data_dir / 'ratings' / round_name / 'sheet.csv'}"
+        try:
+            app = _rater_app()
+            if app is None:
+                return f"{sheet}; the rater app isn't deployed"
+            app.publish(round_name, code, "audit", rater_client.items(rows), 1)
+        except Exception as err:  # the version is already live, so the sheet must still go out
+            return f"{sheet}; the rater app refused it: {err}"
+        return f"round {round_name} in the rater app ({len(rows)} rows), or as a {sheet}"
 
-    def audit_done(name: str) -> bool:
+    def decided(name: str) -> bool:
         registry = _registry(data_dir)
         try:
             return any(c.reason.startswith("audit ") for c in registry.history(name))
         finally:
             registry.close()
+
+    def audit_done(name: str) -> bool:
+        """Decided already, or decided now from the rater app's finished scores."""
+        if decided(name):
+            return True
+        round_name = f"audit-{name}"
+        try:
+            app = _rater_app()
+            if app is None or not _collect_round(app, round_name, data_dir):
+                return False
+        except Exception as err:  # the scores stay in the app; the next pass tries again
+            typer.echo(f"couldn't collect {round_name} from the rater app: {err}")
+            return False
+        audit_decide(name, None, data_dir)
+        if decided(name):
+            app.close_round(round_name)
+            return True
+        return False
 
     return Steps(
         refresh_data=refresh_data,
@@ -1477,6 +1507,26 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
         record_spend=lambda run, kind, usd: ledger.record(ledger_path, run, code, kind, usd),
         spent_on_language=lambda: ledger.spent_in_month(ledger_path, language=code),
     )
+
+
+def _rater_app() -> "rater_client.RaterApp | None":
+    """The deployed rater app, or None. Tests put a fake here."""
+    return rater_client.remote()
+
+
+def _collect_round(app: "rater_client.RaterApp", round_name: str, data_dir: Path) -> bool:
+    """Store a round's scores from the rater app once enough raters have finished it."""
+    collected = app.collect(round_name)
+    if not collected["complete"]:
+        return False
+    directory = data_dir / "ratings" / round_name
+    key = json.loads((directory / "key.json").read_text(encoding="utf-8"))
+    for rater_id, ratings in rater_client.to_ratings(collected, key, round_name).items():
+        write_jsonl(directory / f"ratings-{rater_id}.jsonl", ratings)
+        rate = rating.check_pass_rate(ratings)
+        checks = "no hidden checks" if rate is None else f"hidden checks passed: {rate:.0%}"
+        typer.echo(f"stored {len(ratings)} ratings from {rater_id} for {round_name}, {checks}")
+    return True
 
 
 def _cycle_languages(only: str | None) -> list[str]:
@@ -1601,8 +1651,8 @@ def status(
         typer.echo(f"  spent this month: ${here:.2f}" + (f" of ${cap:.2f}" if cap else ""))
         if state.stage == "audit" and state.run:
             typer.echo(
-                f"  waiting for the audit of {state.run}: "
-                f"`flywheel remote sheet {state.run}` fetches the sheet for the speaker"
+                f"  waiting for the audit of {state.run}, in the rater app, or as a sheet "
+                f"from `flywheel remote sheet {state.run}`"
             )
         for line in state.log[-10:]:
             typer.echo(f"    {line}")
@@ -1785,6 +1835,72 @@ def remote_audit(
     typer.echo(
         _remote("work").remote("audit", model=model_id, sheet=scored.read_bytes(), rater=rater),
         nl=False,
+    )
+
+
+raters_app = typer.Typer(
+    no_args_is_help=True,
+    help="The rater app on Modal: native speakers score rounds through a private link.",
+)
+app.add_typer(raters_app, name="raters")
+
+
+def _deployed_raters() -> Any:
+    found = rater_client.remote()
+    if found is None:
+        raise typer.BadParameter("the rater app isn't deployed; run `flywheel raters deploy`")
+    return found
+
+
+@raters_app.command("deploy")
+def raters_deploy() -> None:
+    """Deploy the rater app. It costs nothing while nobody is scoring."""
+    if not Path("pyproject.toml").exists():
+        raise typer.BadParameter("run this from the repository root")
+    from flywheel.raters import modal_app
+
+    modal_app.app.deploy()
+    typer.echo(f"deployed {rater_client.APP_NAME}")
+
+
+@raters_app.command("invite")
+def raters_invite(tgt: LanguageArgument) -> None:
+    """Make a private link for a new rater of a language. It is shown only this once."""
+    language = _target(tgt)
+    found = _deployed_raters()
+    rater_id, token = found.invite(language.code)
+    typer.echo(f"{rater_id}, a {language.name} rater: {found.url()}/r/{token}")
+    typer.echo("Send it to the speaker privately. Anyone with the link can score as them.")
+
+
+@raters_app.command("status")
+def raters_status() -> None:
+    """Each rater, and each round's progress and hidden-check pass rates."""
+    overview = _deployed_raters().overview()
+    for rater_id, language, accepted, active in overview["raters"]:
+        state = ("active" if active else "off") + ("" if accepted else ", terms not accepted yet")
+        typer.echo(f"{rater_id} ({language}): {state}")
+    for found in overview["rounds"]:
+        status = "closed" if found["closed"] else "open"
+        typer.echo(f"{found['name']} ({found['language']}, {found['purpose']}, {status})")
+        for rater_id, count in found["by_rater"].items():
+            rate = found["check_pass"].get(rater_id)
+            checks = "no checks yet" if rate is None else f"checks {rate:.0%}"
+            typer.echo(f"  {rater_id}: {count} of {found['rows']}, {checks}")
+
+
+@raters_app.command("forget")
+def raters_forget(
+    rater_id: str, yes: Annotated[bool, typer.Option("--yes", help="Delete them.")] = False
+) -> None:
+    """Delete a rater's scores in the app and turn off their link, at their request."""
+    if not yes:
+        typer.echo(f"Nothing was deleted. Pass --yes to delete {rater_id}'s scores.")
+        return
+    removed = _deployed_raters().forget(rater_id)
+    typer.echo(
+        f"deleted {removed} scores and turned off {rater_id}'s link. Ratings already "
+        "imported into data/ratings stay until you remove them there."
     )
 
 

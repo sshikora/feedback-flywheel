@@ -20,12 +20,16 @@ dependencies = [
 [project.optional-dependencies]
 # The scheduled cycle on Modal scans the app's comparisons table.
 cycle = ["boto3>=1.35,<2"]
+# The rater app, a FastAPI service on Modal (docs/decisions/0025).
+raters = ["fastapi>=0.115,<1", "python-multipart>=0.0.20,<1"]
 
 [project.scripts]
 flywheel = "flywheel.cli:app"
 
 [dependency-groups]
 dev = [
+    "fastapi>=0.115,<1",
+    "python-multipart>=0.0.20,<1",
     "mypy>=1.11",
     "pytest>=8.3",
     "ruff>=0.6",

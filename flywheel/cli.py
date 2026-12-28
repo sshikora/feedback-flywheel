@@ -870,7 +870,7 @@ def rate_sample(
     human = [event for event in curated if event.source == good_from and event.origin == "human"]
     if len(human) < checks:
         raise typer.BadParameter(f"{good_from} has {len(human)} human pairs, fewer than --checks")
-    rows = rating.build_sample_rows(pairs, human, seed, round_name, size, checks)
+    rows = rating.build_sample_rows(pairs, rating.pairs_from(human), seed, round_name, size, checks)
     directory = data_dir / "ratings" / round_name
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "sheet.csv").write_text(rating.render_sheet(rows), encoding="utf-8")
@@ -1529,12 +1529,186 @@ def _collect_round(app: "rater_client.RaterApp", round_name: str, data_dir: Path
     return True
 
 
-def _cycle_languages(only: str | None) -> list[str]:
-    """The languages a pass covers: every live one, or the one asked for."""
+def _cycle_languages(only: str | None) -> list[languages.Language]:
+    """The languages a pass covers: every live or onboarding one, or the one asked for."""
     if only is not None:
-        _target(only)
-        return [only]
-    return [language.code for language in languages.load().targets("live")]
+        return [_target(only)]
+    return languages.load().targets("live", "onboarding")
+
+
+TEACHER_SOURCES = ("wikinews", "tatoeba")  # the shared English text every language gets
+
+
+def _onboarding_rounds(code: str) -> tuple[str, str]:
+    return f"onboard-{code}-baseline", f"onboard-{code}-teacher"
+
+
+def _write_round(round_name: str, rows: list[rating.SheetRow], data_dir: Path) -> None:
+    """The sheet and key for a round, as `rate export` writes them."""
+    directory = data_dir / "ratings" / round_name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "sheet.csv").write_text(rating.render_sheet(rows), encoding="utf-8")
+    write_json(directory / "key.json", rating.key_entries(rows))
+
+
+def _onboarding_steps(
+    code: str, config: CycleConfig, data_dir: Path, cache_dir: Path = Path(".cache")
+) -> Any:
+    """The real work behind each stage of a new language's onboarding."""
+    from flywheel.cycle import configs as cycle_configs
+    from flywheel.cycle import ledger, onboarding
+
+    language = _target(code)
+    rules = config.onboarding
+    ledger_path = layout.ledger_path(data_dir)
+    baseline_config = cycle_configs.baseline_path(data_dir / "cycle" / "configs", language)
+    baseline_round, teacher_round = _onboarding_rounds(code)
+
+    def missing_keys(*names: str) -> str | None:
+        absent = [name for name in names if not os.environ.get(name)]
+        return f"{', '.join(absent)} not set" if absent else None
+
+    def prepare() -> str | None:
+        for name in TEACHER_SOURCES:
+            if not (data_dir / "sources" / f"{name}.jsonl").exists():
+                return f"no shared English text from {name}; run `flywheel ingest source {name}`"
+        for split in flores.SPLITS:
+            if not (data_dir / "eval" / f"{language.eval_set(split)}.jsonl").exists():
+                ingest_flores(code, split, data_dir, cache_dir)
+        cycle_configs.write_once(baseline_config, cycle_configs.baseline_toml(language, rules))
+        return None
+
+    def baseline() -> str | None:
+        if missing := missing_keys("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
+            return missing
+        try:
+            eval_translate(baseline_config, None, True, data_dir)
+            eval_judge(baseline_config, True, data_dir)
+            write_report(baseline_config, data_dir)
+        except typer.Exit:
+            return "stopped part way; the finished work is saved and the next pass carries on"
+        return None
+
+    def headroom() -> float:
+        settings = EvalConfig.from_toml(baseline_config)
+        found = json.loads((_run_dir(settings, data_dir) / "report.json").read_text())
+        chrf = {row["model"]: row["chrf"]["value"] for row in found["models"]}
+        best = max(chrf[model] for model in settings.model_ids("compare"))
+        return float(best - chrf[settings.model_ids("base")[0]])
+
+    def teacher_step() -> str | None:
+        if missing := missing_keys("DEEPSEEK_API_KEY"):
+            return missing
+        share = rules.teacher_usd / len(TEACHER_SOURCES)
+        try:
+            for name in TEACHER_SOURCES:
+                ingest_teacher(name, code, share, True, data_dir)
+        except typer.Exit:
+            return "stopped part way; the finished work is saved and the next pass carries on"
+        return None
+
+    def teacher_rows() -> list[rating.SheetRow]:
+        curated = [
+            item.event for item in read_jsonl(data_dir / "curated" / "train.jsonl", CuratedEvent)
+        ]
+        pairs = [
+            event
+            for event in curated
+            if event.input.tgt_lang == code and event.source.startswith(teacher.source_name(""))
+        ]
+        dev = read_jsonl(data_dir / "eval" / f"{language.eval_set('dev')}.jsonl", EvalSegment)
+        return rating.build_sample_rows(
+            pairs,
+            rating.reference_pairs(dev),
+            "flywheel-v1",
+            teacher_round,
+            rules.teacher_sample,
+            rules.teacher_checks,
+        )
+
+    def publish_round1() -> tuple[bool, str]:
+        app = _rater_app()
+        if app is None:
+            return False, "the rater app isn't deployed"
+        curate(data_dir, None)
+        scored = rate_export(baseline_round, [baseline_config], None, data_dir)
+        checked = teacher_rows()
+        _write_round(teacher_round, checked, data_dir)
+        try:
+            for name, purpose, rows in (
+                (baseline_round, "baseline", scored),
+                (teacher_round, "teacher", checked),
+            ):
+                app.publish(name, code, purpose, rater_client.items(rows), 1)
+        except Exception as err:  # the next pass publishes again; the same rows are a no-op
+            return False, f"the rater app refused round 1: {err}"
+        return True, (
+            f"{baseline_round} ({len(scored)} rows) and {teacher_round} ({len(checked)} rows) "
+            "in the rater app"
+        )
+
+    def collect_round1() -> "onboarding.Round1 | str":
+        app = _rater_app()
+        if app is None:
+            return "the rater app isn't deployed"
+        try:
+            for name in (baseline_round, teacher_round):
+                if not _collect_round(app, name, data_dir):
+                    return f"a speaker to finish {name} in the rater app"
+        except Exception as err:  # the scores stay in the app; the next pass tries again
+            return f"couldn't collect round 1 from the rater app: {err}"
+        settings = EvalConfig.from_toml(baseline_config)
+        every = _load_ratings(data_dir)
+        trusted = {
+            name: [
+                r
+                for r in rating.trusted_ratings(
+                    [r for r in every if r.round == name], settings.rating.min_check_pass
+                )
+                if r.check is None
+            ]
+            for name in (baseline_round, teacher_round)
+        }
+        for name, kept in trusted.items():
+            if not kept:
+                return (
+                    f"a speaker who passes the hidden checks to finish {name}; "
+                    "those who finished it missed them"
+                )
+        inputs = _load_inputs(settings, data_dir)
+        pairs, agreed = onboarding.judge_agreement(
+            trusted[baseline_round],
+            settings.model_ids("base")[0],
+            settings.model_ids("compare"),
+            inputs.segments,
+            report.stored_outputs(inputs),
+            inputs.verdicts,
+        )
+        adequacy = onboarding.teacher_adequacy(
+            trusted[teacher_round], settings.resamples, settings.seed
+        )
+        return onboarding.Round1(adequacy, pairs, agreed)
+
+    def close_round1() -> None:
+        app = _rater_app()
+        if app is not None:
+            for name in (baseline_round, teacher_round):
+                app.close_round(name)
+
+    return onboarding.Steps(
+        prepare=prepare,
+        baseline=baseline,
+        headroom=headroom,
+        teacher=teacher_step,
+        publish_round1=publish_round1,
+        collect_round1=collect_round1,
+        close_round1=close_round1,
+        spent_this_month=lambda: ledger.spent_in_month(ledger_path),
+        spent_on_language=lambda: ledger.spent_in_month(ledger_path, language=code),
+        record_spend=lambda kind, usd: ledger.record(
+            ledger_path, f"onboard-{code}", code, kind, usd
+        ),
+    )
 
 
 @app.command()
@@ -1577,15 +1751,21 @@ def cycle(
 
     Safe to run on a schedule. Each run carries on from where the last one stopped,
     and stops when it has to wait, such as for training or for the audit. Each live
-    language has its own pass, one after another.
+    language has its own pass, one after another, and then each language being added
+    moves toward its first speaker round.
     """
+    from flywheel.cycle import onboarding
     from flywheel.cycle.config import plan
     from flywheel.cycle.run import Settings, advance
 
     settings = CycleConfig.from_toml(config)
     _require_migrated(data_dir)
-    codes = _cycle_languages(language)
-    plans = [plan(settings, code) for code in codes]
+    chosen = _cycle_languages(language)
+    plans = [plan(settings, lang.code) for lang in chosen if lang.status == "live"]
+    joining = [lang for lang in chosen if lang.status == "onboarding"]
+    for lang in chosen:
+        if lang.status == "paused":
+            typer.echo(f"{lang.code}: paused")
     refreshed: list[bool] = []
 
     def refresh() -> None:
@@ -1597,8 +1777,8 @@ def cycle(
         curate(data_dir, None)
         refreshed.append(True)
 
-    if not plans:
-        typer.echo("no language is live")
+    if not plans and not joining:
+        typer.echo("no language is live or being added")
     for each in plans:
         run_settings = Settings(
             min_new_votes=each.min_new_votes,
@@ -1615,6 +1795,21 @@ def cycle(
         for message in run_settings.messages:
             typer.echo(f"{each.code}: {message}")
         typer.echo(f"{each.code}: stage {state.stage}" + (f" ({state.run})" if state.run else ""))
+    for lang in joining:
+        joined = onboarding.Settings(
+            rules=settings.onboarding,
+            monthly_usd=settings.budget.monthly_usd,
+            language_usd=lang.settings.monthly_usd,
+            spend=yes,
+        )
+        found = onboarding.advance(
+            layout.onboarding_path(data_dir, lang.code),
+            _onboarding_steps(lang.code, settings, data_dir),
+            joined,
+        )
+        for message in joined.messages:
+            typer.echo(f"{lang.code}: {message}")
+        typer.echo(f"{lang.code}: onboarding, at {found.stage}")
 
 
 @app.command()
@@ -1646,8 +1841,10 @@ def status(
         cap = known.get(code).settings.monthly_usd if code in known else None
         here = ledger.spent_in_month(ledger_path, language=code)
         typer.echo(f"{name} ({code}), {known.get(code).status if code in known else 'no file'}")
+        joining = code in known and known.get(code).status == "onboarding"
         typer.echo(f"  live: {record.id if record else 'none'}")
-        typer.echo(f"  stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
+        if not joining:
+            typer.echo(f"  stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
         typer.echo(f"  spent this month: ${here:.2f}" + (f" of ${cap:.2f}" if cap else ""))
         if state.stage == "audit" and state.run:
             typer.echo(
@@ -1656,6 +1853,13 @@ def status(
             )
         for line in state.log[-10:]:
             typer.echo(f"    {line}")
+        if joining:
+            from flywheel.cycle.onboarding import OnboardingState
+
+            onboarding_state = OnboardingState.load(layout.onboarding_path(data_dir, code))
+            typer.echo(f"  onboarding: at {onboarding_state.stage}")
+            for line in onboarding_state.log[-10:]:
+                typer.echo(f"    {line}")
 
 
 audit_app = typer.Typer(no_args_is_help=True, help="The blind audit of a version after release.")
@@ -1716,6 +1920,111 @@ def audit_decide(
     typer.echo(
         f"{model_id} failed its audit and no earlier version exists. The endpoint is stopped; "
         "set HOUSE_MODEL_ENABLED to false in the app."
+    )
+
+
+language_app = typer.Typer(
+    no_args_is_help=True, help="Add a target language, which the daily job then carries forward."
+)
+app.add_typer(language_app, name="language")
+
+NEW_LANGUAGE = """\
+# {name}, added with `flywheel language add` on {day}. See docs/decisions/0025.
+# The daily job carries it through the baseline, the teacher and the first speaker round,
+# spending at most what this file and configs/cycle.toml allow.
+
+code = "{code}"
+name = "{name}"
+flores = "{flores}"
+status = "onboarding"
+
+# [cycle]
+# training_from: set this when the app's privacy page covers {name}. Until then none of
+# its votes may train.
+"""
+
+
+@language_app.command("add")
+def language_add(
+    code: Annotated[str, typer.Argument(help="The app's code for it, such as ilo.")],
+    name: Annotated[str, typer.Option(help="Its name in English, as prompts use it.")],
+    flores_code: Annotated[
+        str, typer.Option("--flores", help="FLORES-200's code for it, such as ilo_Latn.")
+    ],
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Write the file, which approves this spending.")
+    ] = False,
+    config: Annotated[Path, typer.Option(help="The cycle TOML file.")] = Path("configs/cycle.toml"),
+    cache_dir: Annotated[Path, typer.Option(help="Where the download is kept.")] = Path(".cache"),
+) -> None:
+    """Add a target language: write its file, which the daily job then moves forward.
+
+    Checks that FLORES-200 has the language, shows what onboarding may spend, and
+    with --yes writes configs/languages/<code>.toml with the status `onboarding`.
+    Merging that file and deploying the cycle starts it.
+    """
+    import re
+    import tarfile
+
+    settings = CycleConfig.from_toml(config)
+    directory = languages.directory()
+    path = directory / f"{code}.toml"
+    if not re.fullmatch(r"[a-z]{2,3}", code):
+        raise typer.BadParameter(f"{code!r} is not a two- or three-letter code")
+    if path.exists():
+        raise typer.BadParameter(f"{path} already exists")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z ()'-]*", name):
+        raise typer.BadParameter(f"{name!r} is not a language name")
+    if not re.fullmatch(r"[a-z]{3}_[A-Z][a-z]{3}", flores_code):
+        raise typer.BadParameter(f"{flores_code!r} is not a FLORES-200 code, such as ilo_Latn")
+    taken = [lang.code for lang in languages.load().targets() if lang.flores == flores_code]
+    if taken:
+        raise typer.BadParameter(f"{taken[0]} already uses {flores_code}")
+    with tarfile.open(flores.fetch_archive(cache_dir), "r:gz") as tar:
+        present = set(tar.getnames())
+    for split in flores.SPLITS:
+        if f"./flores200_dataset/{split}/{flores_code}.{split}" not in present:
+            raise typer.BadParameter(f"FLORES-200 has no {split} split for {flores_code}")
+    rules = settings.onboarding
+    text = NEW_LANGUAGE.format(
+        code=code, name=name, flores=flores_code, day=datetime.now(UTC).date().isoformat()
+    )
+    added = languages.parse(text, directory)
+    typer.echo(f"{name} ({code}): FLORES-200 has {flores_code}.")
+    typer.echo("Onboarding, in daily passes, inside the shared budget:")
+    typer.echo(
+        f"  baseline: the base and {len(rules.app_models)} app models on FLORES devtest, "
+        f"and the judge, up to ${rules.baseline_usd:.2f}. It stops here unless the base is "
+        f"at least {rules.min_headroom_chrf:.1f} chrF++ below the best app model."
+    )
+    typer.echo(f"  teacher: the shared English text, up to ${rules.teacher_usd:.2f}")
+    typer.echo(
+        f"  round 1 in the rater app: {rules.rating_sentences} FLORES sentences per model and "
+        f"{rules.teacher_sample} teacher pairs for a speaker, free. It stops here unless the "
+        "teacher passes."
+    )
+    typer.echo(
+        f"  then the first training, priced by Together before it starts, plus "
+        f"${settings.budget.eval_usd:.2f} to evaluate it, once the shared adapter endpoint "
+        "can serve it"
+    )
+    typer.echo(f"  at most ${added.settings.monthly_usd:.2f} a month on {code}, from default.toml")
+    if not yes:
+        typer.echo("Nothing was written. Pass --yes to write the file and approve this.")
+        return
+    path.write_text(text, encoding="utf-8")
+    languages.reload()
+    try:
+        languages.load().target(code)
+    except Exception:
+        path.unlink()
+        languages.reload()
+        raise
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"Next: merge it in a pull request, run `flywheel remote deploy`, and invite a speaker "
+        f"with `flywheel raters invite {code}`. The daily job does the rest; "
+        "`flywheel remote status` shows how far it has got."
     )
 
 
@@ -1877,6 +2186,10 @@ def raters_invite(tgt: LanguageArgument) -> None:
 def raters_status() -> None:
     """Each rater, and each round's progress and hidden-check pass rates."""
     overview = _deployed_raters().overview()
+    if not overview["raters"]:
+        typer.echo("no raters yet; invite one with `flywheel raters invite <code>`")
+    if not overview["rounds"]:
+        typer.echo("no rounds yet")
     for rater_id, language, accepted, active in overview["raters"]:
         state = ("active" if active else "off") + ("" if accepted else ", terms not accepted yet")
         typer.echo(f"{rater_id} ({language}): {state}")

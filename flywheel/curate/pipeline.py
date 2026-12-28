@@ -1,10 +1,13 @@
 """The curation run: consent, spam, dedupe, scoring, split, leakage.
 
+Inputs are split per language: the same English sentence can be held out in one
+language and train in another.
+
 Spam is removed before dedupe so that rejected votes cannot add support to anything.
 """
 
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -58,16 +61,24 @@ def curate(
         side.append(group)
 
     fixed_eval = LeakageIndex(segment_texts(eval_segments), config.near_dup_threshold)
-    heldout_index = LeakageIndex(
-        (text for group in heldout_groups for text in event_texts(group.event)),
-        config.near_dup_threshold,
-    )
+    # Held-out text is checked within its target language. Every language translates the
+    # same English text, and each language's model is its own, so a sentence held out in
+    # one language says nothing about another's training pairs.
+    held_by_language: dict[str, list[str]] = defaultdict(list)
+    for group in heldout_groups:
+        held_by_language[group.event.input.tgt_lang].extend(event_texts(group.event))
+    heldout_index = {
+        language: LeakageIndex(texts, config.near_dup_threshold)
+        for language, texts in held_by_language.items()
+    }
+    nothing_held = LeakageIndex([], config.near_dup_threshold)
 
     train: list[CuratedEvent] = []
     for group in train_groups:
+        held = heldout_index.get(group.event.input.tgt_lang, nothing_held)
         if leaks(group.event, fixed_eval):
             dropped["leak_fixed_eval"] += 1
-        elif leaks(group.event, heldout_index):
+        elif leaks(group.event, held):
             dropped["leak_heldout"] += 1
         else:
             train.append(_to_curated(group))

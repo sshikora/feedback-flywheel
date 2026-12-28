@@ -18,7 +18,7 @@ class Spend(BaseModel):
     at: datetime
     run: str
     language: str = Field(pattern=r"^[a-z]{2,3}$")
-    kind: str = Field(description="training or evaluation")
+    kind: str = Field(description="training, evaluation, or a new language's baseline or teacher")
     usd: float = Field(ge=0)
 
 

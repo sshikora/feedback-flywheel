@@ -31,6 +31,23 @@ WRONG_CHECK_MAX = 2  # a translation of another sentence should reach at most th
 FORMULA_STARTS = ("=", "+", "-", "@")
 
 
+class Pair(NamedTuple):
+    """A sentence and a translation known to be good, such as a human reference."""
+
+    id: str
+    source: str
+    translation: str
+
+
+def pairs_from(events: Iterable[FeedbackEvent]) -> list[Pair]:
+    return [Pair(event.id, event.input.text, event.chosen_output) for event in events]
+
+
+def reference_pairs(segments: Iterable[EvalSegment]) -> list[Pair]:
+    """Eval set references, such as FLORES dev, which people translated."""
+    return [Pair(segment.id, segment.source, segment.reference) for segment in segments]
+
+
 class SheetRow(NamedTuple):
     row: str
     source: str
@@ -80,7 +97,7 @@ def build_rows(
 
 def build_sample_rows(
     events: Sequence[FeedbackEvent],
-    good: Sequence[FeedbackEvent],
+    good: Sequence[Pair],
     seed: str,
     round_name: str,
     size: int,
@@ -89,12 +106,12 @@ def build_sample_rows(
     """Rows for a check of training pairs, shuffled.
 
     `events` are the pairs to check, with an even share drawn from each source. The
-    good checks are pairs from `good`, such as human corpus pairs. The wrong checks put
-    one sampled answer under another sampled sentence.
+    good checks are pairs from `good`, such as human corpus pairs or FLORES references.
+    The wrong checks put one sampled answer under another sampled sentence.
     """
 
-    def ranked(pool: Iterable[FeedbackEvent]) -> list[FeedbackEvent]:
-        return sorted(pool, key=lambda event: _digest(seed, event.id))
+    def ranked[T: (FeedbackEvent, Pair)](pool: Iterable[T]) -> list[T]:
+        return sorted(pool, key=lambda item: _digest(seed, item.id))
 
     by_source: dict[str, list[FeedbackEvent]] = defaultdict(list)
     for event in events:
@@ -112,8 +129,9 @@ def build_sample_rows(
         return SheetRow(row, event.input.text, translation, event.id, model, check)
 
     rows = [make(event, event.chosen_output, event.signal.chosen[0], None) for event in chosen]
-    for event in ranked(good)[:checks]:
-        rows.append(make(event, event.chosen_output, REFERENCE_CHECK, "good"))
+    for pair in ranked(good)[:checks]:
+        row = _digest(seed, round_name, pair.id, REFERENCE_CHECK)[:10]
+        rows.append(SheetRow(row, pair.source, pair.translation, pair.id, REFERENCE_CHECK, "good"))
     mixed = ranked(chosen)
     for index, event in enumerate(mixed[:checks]):
         other = mixed[(index + 1) % len(mixed)]

@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 and 2 are built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 3 are built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -143,7 +143,24 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
   - If the app isn't deployed or refuses the round, the sheet still goes out and `flywheel remote audit` works as before.
 - **The operator's page** lists every round, each rater's progress and their hidden-check pass rate, behind Modal's proxy auth. `flywheel raters status` shows the same from the command line, and `flywheel raters forget <id>` deletes a rater's scores on request.
 - **Tested.** Tests cover the store, the pages, the escaping, and the cycle publishing an audit and deciding it from the app's scores. A test deployment on Modal took a round from publish to collect through real links, and refused the operator's page without proxy auth.
-- **Left for later steps:** repeated items to measure each rater's consistency, the teacher check as a task type (step 3), and picks and corrections (step 5).
+- **Left for later steps:** repeated items to measure each rater's consistency, and picks and corrections (step 5). The teacher check became a round in step 3.
+
+**Step 3, as built.**
+- **One command.** `flywheel language add <code> --name <Name> --flores <code>` checks that FLORES-200 has the language, shows what onboarding may spend, and with `--yes` writes `configs/languages/<code>.toml` with the status `onboarding`. Merging that file and running `flywheel remote deploy` is the yes to the spending. The file has no `training_from`, so none of the language's votes can train until the app's privacy page covers it.
+- **The daily job carries it forward.** Each pass runs the live languages, then moves each onboarding language as far as it can. Its state is in `cycle/<code>/onboarding.json` on the volume. `flywheel status` shows its stage and log.
+  1. **checks:** stores FLORES dev and devtest for the language, finds the shared English text, and writes the baseline's eval config once, so its sentences are fixed before anything is translated.
+  2. **baseline:** the base model and the app's three models on FLORES devtest, and the judge on the base against each, in both orders. It sets aside $3. At Opus 5.5's batch price, Cebuano's six-model baseline puts this one at about $2: $0.54 for translation and about $1.50 for the judge. Under 5 chrF++ of headroom, the language stops with the numbers.
+  3. **teacher:** the teacher translates the 10,000 shared English sentences, up to $1. Cebuano's cost $0.50.
+  4. **round 1:** two rounds go to the rater app, and are free.
+     - The baseline round has 50 FLORES sentences for each of the four models, with 5 hidden checks of each kind.
+     - The teacher check has 100 curated teacher pairs, half from each source. Its good checks are FLORES dev references, because a new language may have no reviewed human corpus. Its wrong checks are teacher answers under another sentence.
+     - A speaker scores both rounds. The next pass collects them, leaving out a rater who missed the hidden checks.
+  5. **ready, or stopped.** It stops if the low end of the 95% range for the teacher pairs' mean adequacy is under 4.0. Cebuano's was 4.60. The judge's agreement is recorded either way: on pairs where the speaker's adequacy differs between the base and an app model, the judge must pick the same side in both orders.
+- **Two rules are new here.** The teacher's bar (4.0 at the low end) and the size of round 1 were not set before. They are set now, before any language is measured by them, in the `[onboarding]` section of `configs/cycle.toml`. The headroom and agreement rules are the defaults above.
+- **Spending** follows the cycle's rules: nothing without `--yes`, and each step only if both the shared budget and the language's cap have room. The ledger records each step under `onboard-<code>`. On Modal, the baseline needs `OPENROUTER_API_KEY` and the teacher needs `DEEPSEEK_API_KEY` in the `flywheel-cycle` secret. Without them the language waits and says which key is missing.
+- **Curation holds out per language.** Held-out text used to be checked across every language. All languages translate the same English, so a second language would have removed about a tenth of Cebuano's training pairs, and the other way round. A sentence held out in one language now says nothing about another's training pairs, since each language has its own model. On a copy of today's data, Cebuano's curated sets and report are byte for byte the same as before.
+- **Where it stops, on purpose.** A ready language waits for step 4. Its first version can't be served until the endpoint takes adapters, so the roughly $5 of training waits too. Step 4 also decides how the judge's agreement sets the language's check before release.
+- **Tested.** Tests run a test language from `language add` to a decided round 1, with every paid call faked and a real rater store: no hand step between the file and the decision, and no model id in what the app receives. Other tests cover the stages with fakes, the budget and cap, the headroom and teacher stops, the agreement rule at its edges, and curation with two languages. A no-spend pass for Ilocano on a copy of the data stored its FLORES sets, wrote its baseline config, counted 4,048 translation requests, and stopped before the baseline: "would spend up to $3.00; run with spending allowed".
 
 **Consequences.**
 - Steps 1 to 4 are mostly plumbing with tests, and change nothing users see for Cebuano until the endpoint moves to adapters.

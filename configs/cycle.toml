@@ -26,3 +26,29 @@ lora_alpha = 128
 judge_sentences = 200
 audit_sentences = 50         # sentences in each audit sheet, both versions blind on each
 max_cost_usd = 2.0
+
+# Adding a language: what `flywheel language add` starts and the daily job carries to the
+# first speaker round. See docs/decisions/0025. The rules are set before any language is
+# measured by them.
+[onboarding]
+base = "qwen/qwen3.5-9b"     # the cycle's base model, on OpenRouter for the headroom check
+min_headroom_chrf = 5.0      # the base must be this far below the best app model on FLORES devtest
+judge_sentences = 200        # the base meets each app model on these, in both orders
+rating_sentences = 50        # FLORES sentences the speaker scores, for each model
+baseline_usd = 3.0           # set aside for the baseline's translations and judge
+teacher_usd = 1.0            # the most the teacher may spend translating the shared English text
+teacher_sample = 100         # teacher pairs the speaker checks, half from each source
+teacher_checks = 6           # hidden good checks from FLORES dev, and as many wrong ones
+min_teacher_adequacy = 4.0   # the low end of the 95% range of the teacher pairs' mean adequacy
+min_judge_agreement = 0.75   # where the speaker's adequacy differs, the judge picks the same side
+min_agreement_pairs = 30     # this many such pairs at least, or the judge isn't trusted yet
+
+[[onboarding.app_models]]    # the app's free models, as in configs/eval.baseline.toml
+id = "google/gemini-3.8-flash"
+reasoning_effort = "low"
+
+[[onboarding.app_models]]
+id = "deepseek/deepseek-v4.1-flash-1017"
+
+[[onboarding.app_models]]
+id = "google/gemma-4-31b-it"

@@ -389,3 +389,27 @@ def test_a_reference_names_exactly_one_candidate():
 
     with pytest.raises(ValidationError):
         ReferenceSignal(chosen=["human:a", "human:b"])
+
+
+def test_a_sentence_held_out_in_one_language_still_trains_in_another():
+    """Every language translates the same English text, and each has its own model."""
+    config = CurationConfig()
+    from flywheel.curate.dedupe import input_key
+
+    def event(text: str, tgt: str):  # type: ignore[no-untyped-def]
+        return make_event(
+            f"{tgt}-{text}",
+            text=text,
+            outputs={"teacher": f"{tgt} answer to {text}"},
+            input=TranslationInput(text=text, src_lang="en", tgt_lang=tgt),
+        )
+
+    text = next(
+        candidate
+        for i in range(10_000)
+        if is_heldout(input_key(event(candidate := f"Sentence {i} here.", "ceb")), config)
+        and not is_heldout(input_key(event(candidate, "tst")), config)
+    )
+    result = curate([event(text, "ceb"), event(text, "tst")], [], config)
+    assert [item.event.input.tgt_lang for item in result.train] == ["tst"]
+    assert [item.event.input.tgt_lang for item in result.heldout] == ["ceb"]

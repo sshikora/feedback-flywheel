@@ -7,6 +7,7 @@ Before 0025 the data directory held one language's data. Now:
 - `teacher/<lang>/<corpus>.jsonl`: the teacher's answers, so a rerun asks only for
   what is missing
 - `cycle/<lang>/state.json`: each language's place in the loop
+- `cycle/<lang>/onboarding.json`: a new language's place on its way to going live
 - `cycle/ledger.jsonl`: spending, each entry with its language
 - the registry: each model with its language
 
@@ -45,6 +46,11 @@ def teacher_path(data_dir: Path, lang: str, corpus: str) -> Path:
 
 def state_path(data_dir: Path, lang: str) -> Path:
     return data_dir / "cycle" / lang / "state.json"
+
+
+def onboarding_path(data_dir: Path, lang: str) -> Path:
+    """A new language's place on its way to its first speaker round."""
+    return data_dir / "cycle" / lang / "onboarding.json"
 
 
 def ledger_path(data_dir: Path) -> Path:

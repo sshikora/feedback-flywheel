@@ -39,9 +39,12 @@ TIMEOUT_SECONDS = 4 * 3600
 SOURCE = "/root"  # where Modal puts the flywheel package
 
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+# The function runs from /root, so the language files are named, not found from cwd.
+LANGUAGES_DIR = ROOT / "configs" / "languages"
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_sync(extras=["cycle"])
+    .env({"FLYWHEEL_LANGUAGES": str(LANGUAGES_DIR)})
     .add_local_dir("configs", str(ROOT / "configs"))
     .add_local_python_source("flywheel")
 )

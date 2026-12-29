@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 
@@ -40,10 +41,45 @@ class Evaluation(Strict):
     max_cost_usd: float = Field(gt=0)
 
 
+class AppModel(Strict):
+    """One of the app's models, which a new language's base model must have room to reach."""
+
+    id: str = Field(pattern=r"^[^/]+/.+$", description="An OpenRouter model id.")
+    reasoning_effort: Literal["low"] | None = None
+
+
+class Onboarding(Strict):
+    """How a new language reaches its first speaker round (decision 0025).
+
+    The rules here are set before any language is measured by them, and change only
+    by an edit to 0025.
+    """
+
+    base: str = Field(pattern=r"^[^/]+/.+$", description="The base model, on OpenRouter.")
+    app_models: list[AppModel] = Field(min_length=1)
+    min_headroom_chrf: float = Field(
+        gt=0, description="How far the base must sit below the best app model on FLORES devtest."
+    )
+    judge_sentences: int = Field(ge=1)
+    rating_sentences: int = Field(ge=10, description="FLORES sentences the speaker scores.")
+    baseline_usd: float = Field(
+        gt=0, description="Set aside for the baseline's translations and judge."
+    )
+    teacher_usd: float = Field(gt=0, description="The most the teacher may spend.")
+    teacher_sample: int = Field(ge=10, description="Teacher pairs the speaker checks.")
+    teacher_checks: int = Field(ge=1, description="Hidden good checks, and as many wrong ones.")
+    min_teacher_adequacy: float = Field(
+        ge=1, le=5, description="The lowest the 95% range of the pairs' adequacy may reach."
+    )
+    min_judge_agreement: float = Field(gt=0.5, le=1)
+    min_agreement_pairs: int = Field(ge=1)
+
+
 class CycleConfig(Strict):
     budget: Budget
     run: RunTemplate
     evaluation: Evaluation
+    onboarding: Onboarding
 
     @classmethod
     def from_toml(cls, path: Path) -> "CycleConfig":

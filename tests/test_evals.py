@@ -463,7 +463,9 @@ class TestSampleSheet:
     def rows(self, size=6, checks=2, round_name="t1"):
         pairs = teacher_pairs("wikinews", 10) + teacher_pairs("tatoeba", 3)
         human = [make_reference(f"h{n}", text=f"Human {n}.") for n in range(4)]
-        return rating.build_sample_rows(pairs, human, "seed", round_name, size, checks)
+        return rating.build_sample_rows(
+            pairs, rating.pairs_from(human), "seed", round_name, size, checks
+        )
 
     def test_draws_evenly_from_each_source(self):
         sampled = [row for row in self.rows() if row.check is None]

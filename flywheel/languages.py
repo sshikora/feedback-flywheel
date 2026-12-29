@@ -166,24 +166,39 @@ def _read(path: Path) -> dict[str, Any]:
         return tomllib.load(file)
 
 
-@functools.cache
-def _load(path: Path) -> Languages:
+def _defaults(path: Path) -> dict[str, Any]:
     defaults_path = path / DEFAULTS
     if not defaults_path.exists():
         raise FileNotFoundError(f"{defaults_path} is missing")
-    defaults = _read(defaults_path)
+    return _read(defaults_path)
+
+
+def _language(raw: dict[str, Any], defaults: dict[str, Any]) -> Language:
+    return Language.model_validate(raw if raw.get("status") == "source" else _merge(defaults, raw))
+
+
+@functools.cache
+def _load(path: Path) -> Languages:
+    defaults = _defaults(path)
     found = []
     for file in sorted(path.glob("*.toml")):
         if file.name == DEFAULTS:
             continue
-        raw = _read(file)
-        if raw.get("status") != "source":
-            raw = _merge(defaults, raw)
-        language = Language.model_validate(raw)
+        language = _language(_read(file), defaults)
         if language.code != file.stem:
             raise ValueError(f"{file} holds {language.code}; name it {language.code}.toml")
         found.append(language)
     return Languages(found)
+
+
+def parse(text: str, path: Path | None = None) -> Language:
+    """A language file's text as it would load, on top of default.toml, without writing it."""
+    return _language(tomllib.loads(text), _defaults((path or directory()).resolve()))
+
+
+def reload() -> None:
+    """Forget the files read so far, such as after adding one."""
+    _load.cache_clear()
 
 
 def load(path: Path | None = None) -> Languages:

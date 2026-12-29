@@ -10,7 +10,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from flywheel.cycle.config import LanguagePlan
+from flywheel.cycle.config import LanguagePlan, Onboarding
+from flywheel.languages import Language
 
 BASE_ID = "modal/qwen3.5-9b"
 
@@ -136,3 +137,48 @@ def write_all(
     write_once(paths.eval, eval_toml(plan, name, against, plan.eval_set))
     write_once(paths.guard, eval_toml(plan, name, against, plan.gate.guard_set))
     return paths
+
+
+def baseline_path(root: Path, language: Language) -> Path:
+    return root / f"eval.baseline-{language.pair}.toml"
+
+
+def baseline_toml(language: Language, rules: Onboarding) -> str:
+    """A new language's baseline: the base model against each of the app's models.
+
+    Written once, before anything is translated, so its rating set and judge sample are
+    fixed in advance like a run's gate.
+    """
+    lines = [
+        "# Written by flywheel cycle for a new language. Do not edit.",
+        f"name = {_string(f'baseline-{language.pair}')}",
+        'purpose = "baseline"',
+        f"eval_set = {_string(language.eval_set('devtest'))}",
+        "resamples = 2000",
+        'seed = "flywheel-v1"',
+        f"max_cost_usd = {rules.baseline_usd}",
+        "max_output_ratio = 5.0",
+        "",
+    ]
+    for app_model in rules.app_models:
+        lines += ["[[models]]", f"id = {_string(app_model.id)}", 'role = "compare"']
+        if app_model.reasoning_effort:
+            lines.append(f"reasoning_effort = {_string(app_model.reasoning_effort)}")
+        lines.append("")
+    lines += [
+        "[[models]]",
+        f"id = {_string(rules.base)}",
+        'role = "base"',
+        "",
+        "[judge]",
+        'model = "claude-opus-5-5"',
+        'family = "anthropic"',
+        'effort = "low"',
+        f"sentences = {rules.judge_sentences}",
+        "",
+        "[rating]",
+        f"sentences = {rules.rating_sentences}",
+        "checks = 5",
+        "",
+    ]
+    return "\n".join(lines)

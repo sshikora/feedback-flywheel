@@ -124,7 +124,7 @@ A pass makes the model the challenger, and a fail holds it as a candidate. Both 
 ```sh
 uv run flywheel cycle --comparisons <export.json>         # reports what it would do, spends nothing
 uv run flywheel cycle --comparisons <export.json> --yes   # trains, evaluates and goes live, inside the budget
-uv run flywheel cycle --language ceb                      # one language; by default, every live one
+uv run flywheel cycle --language ceb                      # one language; by default, every live or onboarding one
 uv run flywheel audit decide <name>                        # after the audit sheet comes back scored
 ```
 
@@ -148,6 +148,16 @@ uv run flywheel raters status                 # each round's progress and hidden
 ```
 
 [configs/cycle.toml](configs/cycle.toml) sets the monthly budget every language shares, and the template for each run's config, which is written and hashed before training. Each language's file sets how many new votes start its run, its cap inside the budget and its gate. Each live language gets its own pass, with its own state, and a model in the registry belongs to one language: promoting or rolling back one language's model never touches another's. Each pass carries on from where the last one stopped. A failed audit rolls back to the version the new one replaced.
+
+### Add a language
+
+```sh
+uv run flywheel language add ilo --name Ilocano --flores ilo_Latn          # checks FLORES, shows the cost
+uv run flywheel language add ilo --name Ilocano --flores ilo_Latn --yes    # writes configs/languages/ilo.toml
+uv run flywheel raters invite ilo                                          # after the merge and remote deploy
+```
+
+The new file has the status `onboarding`. Each daily pass moves the language forward as far as it can: FLORES checks, a baseline of the base model against the app's models with a headroom rule, the teacher on the shared English text, then round 1 in the rater app, where a speaker scores the baseline and checks the teacher's pairs. It costs about $3 before any training, inside the shared budget and the language's cap. The first training waits for the shared adapter endpoint ([0025](docs/decisions/0025-many-languages.md), step 4). The only step left to a person is finding the speaker.
 
 Data from before languages were config belongs to Cebuano, and `flywheel migrate --yes` moves it into Cebuano's places once. The job on Modal runs it before every pass, and it does nothing after the first.
 

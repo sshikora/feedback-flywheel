@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 3 are built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 3 are built, and step 4's pipeline side; the app's side is in review. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -155,12 +155,32 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
      - The baseline round has 50 FLORES sentences for each of the four models, with 5 hidden checks of each kind.
      - The teacher check has 100 curated teacher pairs, half from each source. Its good checks are FLORES dev references, because a new language may have no reviewed human corpus. Its wrong checks are teacher answers under another sentence.
      - A speaker scores both rounds. The next pass collects them, leaving out a rater who missed the hidden checks.
-  5. **ready, or stopped.** It stops if the low end of the 95% range for the teacher pairs' mean adequacy is under 4.0. Cebuano's was 4.60. The judge's agreement is recorded either way: on pairs where the speaker's adequacy differs between the base and an app model, the judge must pick the same side in both orders.
+  5. **passed, or stopped.** It stops if the low end of the 95% range for the teacher pairs' mean adequacy is under 4.0. Cebuano's was 4.60. The judge's agreement is recorded either way: on pairs where the speaker's adequacy differs between the base and an app model, the judge must pick the same side in both orders.
 - **Two rules are new here.** The teacher's bar (4.0 at the low end) and the size of round 1 were not set before. They are set now, before any language is measured by them, in the `[onboarding]` section of `configs/cycle.toml`. The headroom and agreement rules are the defaults above.
 - **Spending** follows the cycle's rules: nothing without `--yes`, and each step only if both the shared budget and the language's cap have room. The ledger records each step under `onboard-<code>`. On Modal, the baseline needs `OPENROUTER_API_KEY` and the teacher needs `DEEPSEEK_API_KEY` in the `flywheel-cycle` secret. Without them the language waits and says which key is missing.
 - **Curation holds out per language.** Held-out text used to be checked across every language. All languages translate the same English, so a second language would have removed about a tenth of Cebuano's training pairs, and the other way round. A sentence held out in one language now says nothing about another's training pairs, since each language has its own model. On a copy of today's data, Cebuano's curated sets and report are byte for byte the same as before.
-- **Where it stops, on purpose.** A ready language waits for step 4. Its first version can't be served until the endpoint takes adapters, so the roughly $5 of training waits too. Step 4 also decides how the judge's agreement sets the language's check before release.
+- **Where it stopped, on purpose.** A language that passed round 1 waited for step 4, since its first version couldn't be served until the endpoint took adapters. Step 4 carries it on.
 - **Tested.** Tests run a test language from `language add` to a decided round 1, with every paid call faked and a real rater store: no hand step between the file and the decision, and no model id in what the app receives. Other tests cover the stages with fakes, the budget and cap, the headroom and teacher stops, the agreement rule at its edges, and curation with two languages. A no-spend pass for Ilocano on a copy of the data stored its FLORES sets, wrote its baseline config, counted 4,048 translation requests, and stopped before the baseline: "would spend up to $3.00; run with spending allowed".
+
+**Step 4, as built, in the pipeline.**
+- **One endpoint, named by language.** `flywheel serve deploy` serves every language's live version, from the registry, under the language's code: a request asks for `ceb`, not a version.
+  - While one language is live, the endpoint serves that version's merged model, as before. It also still answers to the old name, `flywheel`, so the app keeps working until it reads the list.
+  - From the second language on, every language is a LoRA adapter on the shared base, on the one GPU. The old name is refused then, since it would reach the untrained base. Two adapters stay on the GPU; more are swapped in from the container's memory, which vLLM supports but this project hasn't measured (`0022`'s open question).
+  - Each adapter is fetched from Together into the weights volume the first time it is served.
+  - The snapshot is taken after every language has answered a warm-up, so no first visitor pays for one.
+- **The list the app reads.** A small CPU function on the same Modal app, `live_languages`, returns each live language's pair, its names for the prompt and the model to ask for, behind the same proxy auth. No version ids. It is deployed with the weights, so the list and what the GPU serves can't disagree, and reading it never wakes the GPU.
+- **The daily job deploys it.** When a version goes live, or an audit rolls one back in any language, the job deploys the endpoint again for what the registry says. With nothing live in any language, it stops the endpoint. The step 1 rule that only the first language could be deployed is gone.
+- **A new language's first version.** Once round 1 passes, the language's next stage is `first`. Its first pass of the cycle needs no votes: it trains on the curated teacher pairs, is evaluated against the base model on FLORES devtest with dev as the guard, and goes through the gate. Then:
+  - A first version that passes is live on the shared endpoint, and the language's stage becomes `live`. From there the cycle carries it like any live language, with its own trigger, cap and audit.
+  - A first version that fails the gate stops the language with the gate's report. The first version isn't retrained on the same data.
+  - `language add` now shows this part of the cost before `--yes`: training up to the run template's limit, as Together prices it before it starts, and $3 to evaluate.
+- **The check before release, set by round 1.**
+  - Every language's first version gets a speaker's check before release, as Cebuano's did.
+  - The check goes to the rater app as round 2, `gate-<run>`: the same 50 sentences, rule and blinding as an audit. The gate is applied again once a speaker has finished it.
+  - After the first version, a language whose judge agreed with its speakers in round 1 goes live on the automated checks and is audited after, as Cebuano is. A language whose judge didn't agree keeps the check before release for every version. A language with no round 1, like Cebuano, keeps its own setting.
+  - A version checked before release has no audit after it.
+- **A bug found on the way.** The cycle's run names carry the base model's version, like `qwen3.5-9b-sft-cycle-1`, and eval config names didn't allow the dot. Cebuano's next cycle run would have failed when its evaluation started. Eval names now follow the same rule as run names.
+- **Tested.** A test now takes a test language from `language add` to live with no hand step: round 1, its first version trained on fake Together, evaluated, gated, round 2 scored by a speaker in a real rater store, and served by the shared endpoint. Then the next pass waits for votes. Other tests cover the serving shapes, the published list, the rule for the check before release, a rollback in a second language redeploying both languages, and the run names. A guard in the tests now fails any test that would deploy to Modal or call Together.
 
 **Consequences.**
 - Steps 1 to 4 are mostly plumbing with tests, and change nothing users see for Cebuano until the endpoint moves to adapters.

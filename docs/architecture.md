@@ -23,7 +23,7 @@ flowchart TB
         cron["flywheel-cycle: daily pass at 06:00 UTC"]
         volume[("flywheel-data volume: events, snapshots, registry, runs, ratings, ledger")]
         evalgpu["flywheel-eval: vLLM batch on an L4"]
-        serve["flywheel-serve: live endpoint, GPU snapshot, scales to zero"]
+        serve["flywheel-serve: one endpoint for every live language, GPU snapshot, scales to zero; a CPU route lists the languages"]
         weights[("flywheel-weights volume")]
         cron <--> volume
         cron -- "eval sets" --> evalgpu
@@ -40,16 +40,16 @@ flowchart TB
     end
 
     table -- "scan-only key: Cebuano votes" --> cron
-    app -- "English-to-Cebuano comparisons" --> serve
+    app -- "free comparisons into a live language" --> serve
     cron -- "scrubbed training file" --> together
-    together -- "merged weights" --> evalgpu
+    together -- "merged weights and adapters" --> evalgpu
     cron -- "answer pairs" --> judge
     cron <-. "audit sheet and scores" .-> speaker
 ```
 
 Solid lines run without anyone. The dotted line goes through a person, with `flywheel remote sheet` and `flywheel remote audit`.
 
-- **The app** reaches `flywheel-serve` behind Modal's proxy auth, only for free English-to-Cebuano comparisons.
+- **The app** reaches `flywheel-serve` behind Modal's proxy auth, only for free comparisons into a language that is live. It reads which languages are live from the endpoint's list route, which runs on a CPU and never wakes the GPU. One live language is served as its merged model; from the second, each is an adapter on the shared base (`0022`, `0025`).
 - **The scan** reads only voted comparisons into Cebuano.
 - **The training file** is deleted from Together when its job ends.
 - **Merged weights** come back through a short-lived signed link.
@@ -115,7 +115,7 @@ stateDiagram-v2
 | `flywheel-data` Modal volume | Scrubbed events, snapshots, the registry, eval runs, ratings, the cycle's state and spending ledger | None. Volumes are private to the workspace. |
 | `flywheel-cycle` Modal app | Nothing between runs. The raw scan stays on its disk and is deleted after the importer scrubs it. | `flywheel-cycle` (Together, Anthropic), `flywheel-reader` (an AWS key that may only `dynamodb:Scan` the comparisons table), `flywheel-serve` (the endpoint's key) |
 | Together AI | One training file per run, deleted when the job finishes | None |
-| `flywheel-serve` Modal app | The live version's weights and its memory snapshot | `flywheel-serve` |
+| `flywheel-serve` Modal app | Each language's live version (merged weights, or adapters on the shared base) and its memory snapshot | `flywheel-serve` |
 | The app's Secrets Manager | The endpoint's URL, key and Modal proxy token | The app's task role |
 
 Votes into Cebuano may train only if they were cast after the privacy page named Together AI, at 07:03 UTC on 2026-12-25 (`decisions/0009`, `decisions/0023`).
@@ -144,6 +144,6 @@ Every paid step shows its price first and refuses to pass its limit. The cycle s
 | `flywheel/evals` | chrF++ with bootstrap CIs, the blind judge, human rating sheets, reports, the Modal GPU host |
 | `flywheel/promote` | The pre-registered gate |
 | `flywheel/registry` | Model records, status history, model cards |
-| `flywheel/serve` | The live endpoint and the cold-start tests |
+| `flywheel/serve` | The live endpoint for every language, its list of live languages, and the cold-start and smoke tests |
 | `flywheel/cycle` | The loop's stages and rules, the budget ledger, the DynamoDB scan, the Modal schedule |
 | `flywheel/cli.py` | Every command, from `ingest` to `remote` |

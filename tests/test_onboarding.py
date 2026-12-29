@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from flywheel import cli, languages, layout
-from flywheel.cycle import ledger
+from flywheel.cycle import configs, ledger
 from flywheel.cycle.config import CycleConfig
 from flywheel.cycle.onboarding import (
     OnboardingState,
@@ -34,6 +34,7 @@ from flywheel.schema import (
     TranslationRecord,
 )
 from flywheel.storage import append_jsonl, write_jsonl
+from flywheel.train.together import Estimate
 from tests.test_raters import FakeApp
 
 REPO_LANGUAGES = Path(__file__).parent.parent / "configs" / "languages"
@@ -57,6 +58,7 @@ class World:
         self.finished = False
         self.closed = False
         self.agreement = (60, 50)
+        self.first: tuple[str, str] = ("waiting", "training tst-1")
 
     def steps(self) -> Steps:
         def call(name: str, result: object = None):  # type: ignore[no-untyped-def]
@@ -80,6 +82,10 @@ class World:
         def close() -> None:
             self.closed = True
 
+        def first_version() -> tuple[str, str]:
+            self.calls.append("first")
+            return self.first
+
         return Steps(
             prepare=call("prepare"),
             baseline=call("baseline"),
@@ -88,6 +94,7 @@ class World:
             publish_round1=publish,
             collect_round1=collect,
             close_round1=close,
+            first_version=first_version,  # type: ignore[arg-type]
             spent_this_month=lambda: sum(usd for _, usd in self.spent),
             spent_on_language=lambda: sum(usd for _, usd in self.spent),
             record_spend=lambda kind, usd: self.spent.append((kind, usd)),
@@ -106,7 +113,7 @@ def test_without_spending_allowed_it_stops_before_the_baseline(tmp_path):
     assert world.spent == []
 
 
-def test_a_language_goes_from_its_file_to_ready_across_passes(tmp_path):
+def test_a_language_goes_from_its_file_to_live_across_passes(tmp_path):
     world, path = World(), tmp_path / "o.json"
     state = advance(path, world.steps(), settings())
     assert state.stage == "round1" and state.published
@@ -120,16 +127,32 @@ def test_a_language_goes_from_its_file_to_ready_across_passes(tmp_path):
 
     world.finished = True
     state = advance(path, world.steps(), settings())
-    assert state.stage == "ready"
-    assert world.closed
+    assert state.stage == "first"
+    assert world.closed and world.calls[-1] == "first"  # the first version starts at once
     assert state.judge is not None and state.judge.trusted and state.judge.pairs == 60
     assert state.teacher_adequacy is not None and state.teacher_adequacy.value == 4.7
-    # Ready waits for step 4, and says so without growing the log.
+    # The first version's wait is the cycle's to log, not this state's.
     log = len(state.log)
     found = settings()
     advance(path, world.steps(), found)
-    assert "shared adapter endpoint" in found.messages[0]
+    assert found.messages == ["first version: training tst-1"]
     assert len(OnboardingState.load(path).log) == log
+
+    world.first = ("live", "tst-1")
+    state = advance(path, world.steps(), settings())
+    assert state.stage == "live" and "tst-1, is live" in state.log[-1]
+    calls = len(world.calls)
+    found = settings()
+    advance(path, world.steps(), found)
+    assert found.messages == ["live; the cycle carries it"] and len(world.calls) == calls
+
+
+def test_a_first_version_that_fails_the_gate_stops_the_language(tmp_path):
+    world = World()
+    world.finished, world.first = True, ("failed", "tst-1")
+    state = advance(tmp_path / "o.json", world.steps(), settings())
+    assert state.stage == "stopped"
+    assert "first version, tst-1, failed the gate" in (state.reason or "")
 
 
 def test_a_base_close_to_the_app_models_stops_with_a_reason(tmp_path):
@@ -156,7 +179,7 @@ def test_the_judge_is_trusted_at_75_percent_over_30_pairs(tmp_path, pairs, agree
     world = World()
     world.finished, world.agreement = True, (pairs, agreed)
     state = advance(tmp_path / "o.json", world.steps(), settings())
-    assert state.stage == "ready"
+    assert state.stage == "first"
     assert state.judge is not None and state.judge.trusted is trusted
 
 
@@ -342,16 +365,20 @@ def fake_world(data: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     for key in ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"):
         monkeypatch.setenv(key, "test")
 
+    def good(settings: cli.EvalConfig, role: str) -> bool:
+        """The app's models beat the base; a trained first version beats the base."""
+        return role == ("base" if settings.purpose == "candidate" else "compare")
+
     def translate(config, limit, yes, data_dir):  # type: ignore[no-untyped-def]
         settings = cli.EvalConfig.from_toml(config)
         records = [
             TranslationRecord(
                 segment_id=s.id,
                 model_id=m.id,
-                output=s.reference if m.role == "compare" else f"wala {s.id}",
+                output=s.reference if good(settings, m.role) else f"wala {s.id}",
                 cost_usd=0.001,
             )
-            for s in devtest
+            for s in cli._load_segments(settings, data_dir)
             for m in settings.models
         ]
         path = cli._run_dir(settings, data_dir) / "translations.jsonl"
@@ -362,8 +389,13 @@ def fake_world(data: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         settings = cli.EvalConfig.from_toml(config)
         base = settings.model_ids("base")[0]
         found = [
-            JudgeVerdict(segment_id=s.id, first=first, second=second, winner=other)
-            for s in devtest
+            JudgeVerdict(
+                segment_id=s.id,
+                first=first,
+                second=second,
+                winner=base if settings.purpose == "candidate" else other,
+            )
+            for s in cli._load_segments(settings, data_dir)
             for other in settings.model_ids("compare")
             for first, second in ((base, other), (other, base))
         ]
@@ -384,12 +416,36 @@ def fake_world(data: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     monkeypatch.setattr(cli, "eval_translate", translate)
     monkeypatch.setattr(cli, "eval_judge", judge)
     monkeypatch.setattr(cli, "ingest_teacher", teach)
+    monkeypatch.setattr(cli, "_together", lambda: FakeTogether())
 
 
-def speaker_scores(store: RaterStore, token: str, data: Path) -> None:
-    """A careful speaker: the app's models and the teacher score well, the base badly."""
+class FakeTogether:
+    """Training that takes the file, prices it at $3 and finishes at once."""
+
+    def upload(self, path: Path) -> str:
+        assert path.read_text().strip()  # the teacher's pairs, in the app's prompt
+        return "file-1"
+
+    def file_status(self, file_id: str) -> tuple[str, dict[str, object]]:
+        return "COMPLETED", {}
+
+    def estimate(self, request: object) -> Estimate:
+        return Estimate(total_usd=3.0, allowed=True, limit_usd=None, train_tokens=1000)
+
+    def create(self, request: object) -> str:
+        return "ft-1"
+
+    def job(self, job_id: str) -> dict[str, object]:
+        return {"status": "completed"}
+
+    def delete_file(self, file_id: str) -> None:
+        pass
+
+
+def speaker_scores(store: RaterStore, token: str, data: Path, *rounds: str) -> None:
+    """A careful speaker: everything but the untrained base model scores well."""
     keys = {}
-    for name in cli._onboarding_rounds("tst"):
+    for name in rounds or cli._onboarding_rounds("tst"):
         keys[name] = json.loads((data / "ratings" / name / "key.json").read_text())
     rater = store.rater(token)
     assert rater is not None
@@ -398,15 +454,15 @@ def speaker_scores(store: RaterStore, token: str, data: Path) -> None:
         entry = keys[task.round][task.row]
         if entry["check"] == "wrong":
             adequacy = 1
-        elif entry["model_id"] == RULES.base:
+        elif entry["model_id"] in (RULES.base, configs.BASE_ID):
             adequacy = 2
         else:
             adequacy = 5
         store.submit(rater, task.round, task.row, adequacy, 4)
 
 
-def test_a_new_language_reaches_a_decided_round_1_with_no_hand_steps(
-    language_dir, tmp_path, monkeypatch
+def test_a_new_language_goes_from_its_file_to_live_with_no_hand_steps(
+    language_dir, tmp_path, monkeypatch, no_real_deploys
 ):
     data = tmp_path / "data"
     fake_world(data, monkeypatch)
@@ -443,14 +499,42 @@ def test_a_new_language_reaches_a_decided_round_1_with_no_hand_steps(
     out = cycle("--yes")
     assert "round 1 passed" in out
     state = OnboardingState.load(layout.onboarding_path(data, "tst"))
-    assert state.stage == "ready"
+    assert state.stage == "first"
     assert state.judge is not None and state.judge.trusted
     assert state.judge.pairs == RULES.rating_sentences * len(APP_MODELS)
     assert state.teacher_adequacy is not None and state.teacher_adequacy.value == 5.0
     assert all(store.collect(name).complete for name in cli._onboarding_rounds("tst"))
-    assert store.next_task(store.rater(token)) is None  # type: ignore[arg-type]
 
+    # The same pass started the first version, on the teacher's pairs, with no votes.
+    # Fake training finishes at once, so it was also evaluated, and the gate waits for
+    # the speaker's check before release.
+    run = "qwen3.5-9b-sft-cycle-tst-1"
+    assert f"started {run} on 0 new votes, $3.00 to train, against the base model" in out
+    human = configs.RunPaths.under(data / "cycle" / "configs", run)
+    assert "human_check = true" in human.run.read_text()  # every first version gets the check
+    assert f"round gate-{run} in the rater app" in out
+    assert f"tst: first version: {run} is waiting on a gate check" in out
+    assert no_real_deploys == []
+    task = store.next_task(store.rater(token))  # type: ignore[arg-type]
+    assert task is not None and task.round == f"gate-{run}"
+    ((name, language, rows),) = [p for p in app.published if p[0].startswith("gate-")]
+    assert (name, language) == (f"gate-{run}", "tst")
+    assert run not in json.dumps(rows) and configs.BASE_ID not in json.dumps(rows)
+
+    speaker_scores(store, token, data, f"gate-{run}")
+    out = cycle("--yes")
+    assert f"{run} passed the gate, with a speaker's check, and is live" in out
+    assert no_real_deploys == [f"tst:{run}"]  # served by the shared endpoint
+    state = OnboardingState.load(layout.onboarding_path(data, "tst"))
+    assert state.stage == "live"
+    assert store.collect(f"gate-{run}").complete
+    spent = ledger.spent_in_month(layout.ledger_path(data), language="tst")
+    assert spent == pytest.approx(4.0 + 3.0 + CycleConfig.from_toml(CYCLE).budget.eval_usd)
+
+    # From here the cycle carries it like any live language: it waits for votes.
+    out = cycle("--yes")
+    assert "tst: 0 new votes cleared for training, 200 needed" in out
     status = runner.invoke(
         cli.app, ["status", "--data-dir", str(data), "--config", str(CYCLE)]
     ).output
-    assert "Testish (tst), onboarding" in status and "onboarding: at ready" in status
+    assert f"live: {run}" in status and "onboarding: at live" in status

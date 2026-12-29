@@ -157,7 +157,17 @@ uv run flywheel language add ilo --name Ilocano --flores ilo_Latn --yes    # wri
 uv run flywheel raters invite ilo                                          # after the merge and remote deploy
 ```
 
-The new file has the status `onboarding`. Each daily pass moves the language forward as far as it can: FLORES checks, a baseline of the base model against the app's models with a headroom rule, the teacher on the shared English text, then round 1 in the rater app, where a speaker scores the baseline and checks the teacher's pairs. It costs about $3 before any training, inside the shared budget and the language's cap. The first training waits for the shared adapter endpoint ([0025](docs/decisions/0025-many-languages.md), step 4). The only step left to a person is finding the speaker.
+The new file has the status `onboarding`. Each daily pass moves the language forward as far as it can: FLORES checks, a baseline of the base model against the app's models with a headroom rule, the teacher on the shared English text, then round 1 in the rater app, where a speaker scores the baseline and checks the teacher's pairs. It costs about $3 before any training, inside the shared budget and the language's cap. Once the teacher passes, the language's first version goes through the same cycle as Cebuano's: trained on the teacher's pairs for about $3, evaluated against the base model, gated, and checked by the speaker in round 2 before release. A pass puts it live on the shared endpoint. The only step left to a person is finding the speaker.
+
+### Serve the live languages
+
+```sh
+uv run flywheel serve deploy          # lists what is live in each language, and the shape
+uv run flywheel serve deploy --yes    # the daily job does this when a version goes live or rolls back
+uv run flywheel serve smoke --adapters --yes   # a test copy as adapters: every route once, then stopped
+```
+
+One endpoint serves every language's live version under the language's code. While one language is live it serves the merged model, which answers in about half the time. From the second language on, every language is a LoRA adapter on the shared base, on one GPU ([0022](docs/decisions/0022-one-gpu-many-adapters.md)). A small CPU route on the same Modal app lists the live languages, so the app learns about a new one without a code change and without waking the GPU.
 
 Data from before languages were config belongs to Cebuano, and `flywheel migrate --yes` moves it into Cebuano's places once. The job on Modal runs it before every pass, and it does nothing after the first.
 

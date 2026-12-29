@@ -1,6 +1,6 @@
 # 0022: One GPU can serve many languages' adapters
 
-**Status:** Accepted as the way to add languages, 2026-12-15. It has been tested, but nothing serves this way yet. The live endpoint in `0021` still serves the merged Cebuano model.
+**Status:** Accepted as the way to add languages, 2026-12-15. Built into the live endpoint by `0025`, step 4: the endpoint serves the merged model while one language is live, and every language as an adapter from the second.
 
 **Context.** Serving each language as its own merged model on its own GPU makes cost grow with the number of languages. Each trained model is the shared base, Qwen3.5 9B, plus a LoRA adapter. vLLM can serve many adapters on one copy of the base and choose one per request, so one GPU could serve every language. Two things were unknown. vLLM might not support adapters on Qwen3.5, whose layers mix attention with linear attention. And answers through an adapter might differ from the merged model's.
 

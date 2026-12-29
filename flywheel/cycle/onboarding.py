@@ -1,4 +1,4 @@
-"""A new language's way to its first speaker round (decision 0025, step 3).
+"""A new language's way from its file to its first live version (decision 0025).
 
 `flywheel language add` writes the language's file with the status `onboarding`, and
 each daily pass moves it forward as far as it can, as the cycle does for a live
@@ -12,8 +12,12 @@ language:
 4. round 1, in the rater app: a speaker scores the baseline's translations and checks
    a sample of the teacher's. The teacher must pass, and the judge's agreement with
    the speaker is measured.
-5. ready: round 1 passed. The first version trains once the shared adapter endpoint
-   can serve it (0025, step 4).
+5. first: round 1 passed, and the language's first version goes through the daily
+   cycle: trained on the teacher's translations, evaluated against the base model,
+   gated, and checked by a speaker before release in the rater app. A first version
+   that fails the gate stops the language with the gate's report.
+6. live: the first version passed and the shared endpoint serves it. From here the
+   cycle carries the language like any other.
 
 The steps are passed in, so this module holds the order and the rules, and the
 command line supplies the real work. Spending waits for `spend`, inside the shared
@@ -36,7 +40,8 @@ from flywheel.evals.judge import score_pair
 from flywheel.schema import EvalSegment, HumanRating, JudgeVerdict
 from flywheel.storage import write_json
 
-Stage = Literal["checks", "baseline", "teacher", "round1", "ready", "stopped"]
+Stage = Literal["checks", "baseline", "teacher", "round1", "first", "live", "stopped"]
+FirstVersion = Literal["waiting", "live", "failed"]
 
 
 class Interval(BaseModel):
@@ -112,6 +117,9 @@ class Steps:
     collect_round1: Callable[[], Round1 | str]
     """Round 1's measurements once speakers have finished it, or what it waits for."""
     close_round1: Callable[[], None]
+    first_version: Callable[[], tuple[FirstVersion, str]]
+    """Move the first version through the cycle. Returns where it stands, and its id or
+    what it waits for."""
     spent_this_month: Callable[[], float]
     spent_on_language: Callable[[], float]
     record_spend: Callable[[str, float], None]
@@ -205,15 +213,23 @@ def advance(state_path: Path, steps: Steps, settings: Settings) -> OnboardingSta
             if isinstance(found, str):
                 settings.messages.append(f"waiting: {found}")
                 return state
-            return _decide(state, found, rules, steps, say, stop)
+            if _decide(state, found, rules, steps, say, stop).stage == "stopped":
+                return state
+        elif state.stage == "first":
+            outcome, said = steps.first_version()
+            if outcome == "waiting":
+                settings.messages.append(f"first version: {said}")
+                return state
+            if outcome == "failed":
+                return stop(f"its first version, {said}, failed the gate; see its gate report")
+            state.stage = "live"
+            say(f"its first version, {said}, is live; the cycle carries the language from here")
+            return state
+        elif state.stage == "live":
+            settings.messages.append("live; the cycle carries it")
+            return state
         else:
-            if state.stage == "ready":
-                settings.messages.append(
-                    "round 1 passed; the first version trains once the shared adapter "
-                    "endpoint can serve it (0025, step 4)"
-                )
-            else:
-                settings.messages.append(f"stopped: {state.reason}")
+            settings.messages.append(f"stopped: {state.reason}")
             return state
 
 
@@ -244,7 +260,7 @@ def _decide(
             f"the teacher's pairs scored {scored} for adequacy, and the low end must reach "
             f"{rules.min_teacher_adequacy:.1f}; {judge}"
         )
-    state.stage = "ready"
+    state.stage = "first"
     say(f"round 1 passed: the teacher's pairs scored {scored} for adequacy; {judge}")
     return state
 

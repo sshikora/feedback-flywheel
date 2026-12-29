@@ -248,7 +248,7 @@ def audit_rows(sentences: int = 50) -> list[SheetRow]:
 
 @pytest.mark.parametrize(("new", "outcome"), [(5, "audit passed"), (1, "audit failed: human")])
 def test_the_cycle_publishes_the_audit_and_decides_it_from_the_apps_scores(
-    tmp_path, store, monkeypatch, new, outcome
+    tmp_path, store, monkeypatch, new, outcome, no_real_deploys
 ):
     data = tmp_path / "data"
     two_live_versions(data)
@@ -266,8 +266,6 @@ def test_the_cycle_publishes_the_audit_and_decides_it_from_the_apps_scores(
     fake = FakeApp(store)
     monkeypatch.setattr(cli, "rate_export", export)
     monkeypatch.setattr(cli, "_rater_app", lambda: fake)
-    deployed: list[str] = []
-    monkeypatch.setattr(cli, "serve_deploy", lambda model, yes, data_dir: deployed.append(model))
     steps = cli._cycle_steps(cebuano, lambda: None, data)
 
     where = steps.write_audit("v2")
@@ -296,7 +294,7 @@ def test_the_cycle_publishes_the_audit_and_decides_it_from_the_apps_scores(
     registry.close()
     assert outcome in reasons
     assert live is not None and live.id == ("v2" if new == 5 else "v1")
-    assert deployed == ([] if new == 5 else ["v1"])
+    assert no_real_deploys == ([] if new == 5 else ["ceb:v1"])
     assert store.next_task(rater) is None and [p.closed for p in store.progress()] == [True]
 
 

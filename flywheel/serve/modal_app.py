@@ -1,4 +1,9 @@
-"""Serve a trained model on Modal as an OpenAI-compatible endpoint that scales to zero.
+"""Serve the live models on Modal as an OpenAI-compatible endpoint that scales to zero.
+
+The endpoint serves each language's live version under the language's code, merged
+while one language is live and as adapters on the shared base from the second
+(`flywheel.serve.live`). A small CPU route on the same app publishes which languages
+are live, for the app to read without waking the GPU.
 
 Two ways to start, so the cold-start test can compare them:
 
@@ -23,16 +28,42 @@ import modal
 
 from flywheel import languages
 from flywheel.evals.modal_host import GPU, L4_USD_PER_HOUR, MAX_NUM_SEQS, WEIGHTS, volume
+from flywheel.serve import live
 
-WEIGHTS_KEY = os.environ.get("FLYWHEEL_SERVE_WEIGHTS", "qwen3.5-9b-sft-teacher-1")
-# The language the weights translate into, for the warm-up requests. The deploy sets it
-# from the registry; the cold-start test leaves it to the first language.
-LANGUAGE = os.environ.get("FLYWHEEL_SERVE_LANGUAGE") or languages.load().first().code
+DEFAULT_WEIGHTS = "qwen3.5-9b-sft-teacher-1"
+BASE_KEY = "hf--Qwen--Qwen3.5-9B"
+MAX_LORA_RANK = 64
 LANGUAGES_DIR = "/root/configs/languages"  # for the prompt's language names
+
+
+def _default_served() -> list[live.Served]:
+    """The first language's merged model, for the cold-start test, which sets only weights."""
+    first = languages.load().first()
+    source = first.source or "en"
+    return [
+        live.Served(
+            target=first.code,
+            source=source,
+            target_name=first.name,
+            source_name=languages.name(source),
+            run=os.environ.get("FLYWHEEL_SERVE_WEIGHTS") or DEFAULT_WEIGHTS,
+        )
+    ]
+
+
+# What the deploy serves: set by `flywheel serve deploy` from the registry. The
+# containers import this module again, so they get the same through their environment.
+SERVED = (
+    live.decode(os.environ["FLYWHEEL_SERVE_LIVE"])
+    if os.environ.get("FLYWHEEL_SERVE_LIVE")
+    else _default_served()
+)
+SHAPE = live.shape_for(len(SERVED), live.parse_shape(os.environ.get("FLYWHEEL_SERVE_SHAPE")))
+WEIGHTS_KEY = SERVED[0].run if SHAPE == "merged" else BASE_KEY
 # The cold-start test deploys its own app, so it can never replace the live one.
 LIVE = os.environ.get("FLYWHEEL_SERVE_MODE", "live") == "live"
 APP_NAME = "flywheel-serve" if LIVE else "flywheel-serve-test"
-SERVED_NAME = "flywheel"
+SERVED_NAME = live.LEGACY_NAME  # the cold-start and adapter tests ask for this name
 PORT = 8000
 MAX_MODEL_LEN = 4096  # one sentence or short paragraph and its translation
 MAX_SERVING_SEQS = 8  # at most a few comparisons at once, and a smaller cache to save
@@ -42,6 +73,15 @@ START_TIMEOUT_SECONDS = 600  # a start that takes longer than this fails, cappin
 IDLE_SECONDS = 180 if LIVE else 2
 CPU_CORES = 4.0
 MEMORY_MIB = 32768  # sleep mode moves the 17 GB of weights into this memory
+
+# The containers import this module again, so they need the same choices the deploy
+# made: which app, and what it serves.
+DEPLOY_ENV = {
+    "FLYWHEEL_SERVE_MODE": "live" if LIVE else "test",
+    "FLYWHEEL_SERVE_LIVE": live.encode(SERVED),
+    "FLYWHEEL_SERVE_SHAPE": SHAPE,
+    languages.ENV: LANGUAGES_DIR,
+}
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -54,14 +94,17 @@ image = (
             "VLLM_USE_FLASHINFER_SAMPLER": "0",
             # Load every GPU kernel at start, so the snapshot holds them, not first use.
             "CUDA_MODULE_LOADING": "EAGER",
-            # The container imports this module again, so it needs the same choices
-            # the deploy made: which app, and which weights.
-            "FLYWHEEL_SERVE_MODE": "live" if LIVE else "test",
-            "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY,
-            "FLYWHEEL_SERVE_LANGUAGE": LANGUAGE,
-            languages.ENV: LANGUAGES_DIR,
+            **DEPLOY_ENV,
         }
     )
+    .add_local_dir(languages.directory(), LANGUAGES_DIR)
+    .add_local_python_source("flywheel")
+)
+# The list of live languages runs on a small CPU container, so reading it never wakes the GPU.
+list_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install("fastapi[standard]>=0.115,<1", "pydantic>=2,<3")
+    .env(DEPLOY_ENV)
     .add_local_dir(languages.directory(), LANGUAGES_DIR)
     .add_local_python_source("flywheel")
 )
@@ -72,15 +115,16 @@ assert MAX_SERVING_SEQS <= MAX_NUM_SEQS
 
 # The adapter test: one base model with each trained model's LoRA adapter on top,
 # so one GPU could serve every language. Test only, for now.
-BASE_KEY = "hf--Qwen--Qwen3.5-9B"
 ADAPTERS = {"cebuano": "qwen3.5-9b-sft-teacher-1", "human-pairs": "qwen3.5-9b-sft-opus-1"}
 ADAPTER_DIR = f"{WEIGHTS}/adapters"
-MAX_LORA_RANK = 64
 DRIVER_TIMEOUT_SECONDS = 2400  # the adapter test stops here, about $0.80 of GPU time at most
 
 
-def _command(sleep_mode: bool, adapters: bool = False) -> list[str]:
-    lora = [
+def _test_adapter_args() -> list[str]:
+    return [
+        f"{WEIGHTS}/{BASE_KEY}",
+        "--served-model-name",
+        SERVED_NAME,
         "--enable-lora",
         "--max-lora-rank",
         str(MAX_LORA_RANK),
@@ -89,13 +133,15 @@ def _command(sleep_mode: bool, adapters: bool = False) -> list[str]:
         "--lora-modules",
         *(f"{name}={ADAPTER_DIR}/{key}" for name, key in ADAPTERS.items()),
     ]
+
+
+def _command(sleep_mode: bool, model: list[str] | None = None) -> list[str]:
+    """vLLM's command line. `model` names what to serve; by default, the live set."""
+    served = model or live.model_args(SERVED, SHAPE, WEIGHTS, BASE_KEY, MAX_LORA_RANK)
     return [
         "vllm",
         "serve",
-        f"{WEIGHTS}/{BASE_KEY if adapters else WEIGHTS_KEY}",
-        "--served-model-name",
-        SERVED_NAME,
-        *(lora if adapters else []),
+        *served,
         "--host",
         "0.0.0.0",
         "--port",
@@ -135,7 +181,7 @@ WARM_UP_TEXTS = (
 )
 
 
-def _warm_up(model: str = SERVED_NAME) -> float:
+def _warm_up(model: str, language: str) -> float:
     """Answer requests shaped like the app's, so first-use setup happens here.
 
     Same prompt, sampling settings and lengths as real traffic: a request that takes a
@@ -147,14 +193,14 @@ def _warm_up(model: str = SERVED_NAME) -> float:
     from flywheel.evals.modal_host import SAMPLING
     from flywheel.prompts import translation_prompt
 
-    source = languages.load().target(LANGUAGE).source
+    source = languages.load().target(language).source
     started = time.monotonic()
     for text in WARM_UP_TEXTS:
         body = json.dumps(
             {
                 "model": model,
                 "messages": [
-                    {"role": "user", "content": translation_prompt(text, LANGUAGE, source)}
+                    {"role": "user", "content": translation_prompt(text, language, source)}
                 ],
                 "max_tokens": 128,
                 "chat_template_kwargs": {"enable_thinking": False},
@@ -222,7 +268,8 @@ class Snapshot:
     def start(self) -> None:
         self.process = subprocess.Popen(_command(sleep_mode=True))
         _wait_ready(self.process)
-        print(f"flywheel: warm-up before the snapshot took {_warm_up():.1f}s", flush=True)
+        took = sum(_warm_up(s.target, s.target) for s in SERVED)
+        print(f"flywheel: warm-up before the snapshot took {took:.1f}s", flush=True)
         _post("/sleep?level=1")
 
     @modal.enter(snap=False)
@@ -244,6 +291,16 @@ class Snapshot:
         self.process.terminate()
 
 
+@app.function(image=list_image, cpu=0.25, memory=256, scaledown_window=60)
+@modal.fastapi_endpoint(method="GET", requires_proxy_auth=LIVE)
+def live_languages() -> dict[str, Any]:
+    """Which languages the endpoint serves, and the model name to ask for each.
+
+    Behind the same proxy auth as the endpoint. Never wakes the GPU.
+    """
+    return {"languages": live.published(SERVED)}
+
+
 if not LIVE:
 
     @app.cls(
@@ -263,7 +320,7 @@ if not LIVE:
 
         @modal.enter()
         def start(self) -> None:
-            self.process = subprocess.Popen(_command(sleep_mode=False, adapters=True))
+            self.process = subprocess.Popen(_command(False, _test_adapter_args()))
             _wait_ready(self.process)
 
         @modal.web_server(port=PORT, startup_timeout=START_TIMEOUT_SECONDS)
@@ -293,9 +350,10 @@ if not LIVE:
 
         @modal.enter(snap=True)
         def start(self) -> None:
-            self.process = subprocess.Popen(_command(sleep_mode=True, adapters=True))
+            self.process = subprocess.Popen(_command(True, _test_adapter_args()))
             _wait_ready(self.process)
-            took = sum(_warm_up(name) for name in ADAPTERS)
+            first = languages.load().first().code
+            took = sum(_warm_up(name, first) for name in ADAPTERS)
             print(f"flywheel: warm-up before the snapshot took {took:.1f}s", flush=True)
             _post("/sleep?level=1")
 
@@ -321,9 +379,7 @@ if not LIVE:
         .uv_pip_install("httpx==0.28.1")
         .env(
             {
-                "FLYWHEEL_SERVE_MODE": "test",
-                "FLYWHEEL_SERVE_WEIGHTS": WEIGHTS_KEY,
-                languages.ENV: LANGUAGES_DIR,
+                **DEPLOY_ENV,
             }
         )
         .add_local_dir(languages.directory(), LANGUAGES_DIR)

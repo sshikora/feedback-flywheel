@@ -42,6 +42,7 @@ from flywheel.schema import (
 from flywheel.schema.export import stale_schemas, write_schemas
 from flywheel.schema.registry import LIVE as LIVE_STATUSES
 from flywheel.scrub import scrub_events
+from flywheel.serve import live
 from flywheel.storage import append_jsonl, read_jsonl, write_json, write_jsonl
 from flywheel.text import normalize_text
 from flywheel.train import run as training
@@ -1072,52 +1073,245 @@ def _running_containers(app_id: str) -> int:
     return len(json.loads(listed.stdout or "[]"))
 
 
-@serve_app.command("deploy")
-def serve_deploy(model_id: str, yes: Confirm = False, data_dir: DataDir = Path("data")) -> None:
-    """Deploy the live endpoint for a model that passed the gate.
-
-    Deploying costs nothing until a request wakes it. Every route needs Modal's
-    proxy auth, and the vLLM key in `.cache/serve-key`.
-    """
+def _live_served(data_dir: Path) -> list[live.Served]:
+    """Each language's live version, as the endpoint serves it."""
     registry = _registry(data_dir)
     try:
-        record = registry.get(model_id)
-    except KeyError:
-        raise typer.BadParameter(f"{model_id} is not registered") from None
+        records = [registry.live(code) for code in registry.languages()]
     finally:
         registry.close()
-    if record.status not in LIVE_STATUSES:
-        raise typer.BadParameter(
-            f"{model_id} is {record.status}; only a model that passed the gate goes live"
+    known = languages.load()
+    served = []
+    for record in records:
+        if record is None:
+            continue
+        if record.language not in known:
+            typer.echo(f"{record.id} is live in {record.language}, which has no language file")
+            continue
+        source = known.target(record.language).source or "en"
+        served.append(
+            live.Served(
+                target=record.language,
+                source=source,
+                target_name=known.name(record.language),
+                source_name=known.name(source),
+                run=record.id,
+            )
         )
-    if record.language != _first():
-        raise typer.BadParameter(
-            f"{model_id} translates into {record.language}. The endpoint serves one merged "
-            f"model, {_first()}'s, until it serves an adapter per language "
-            "(docs/decisions/0025, step 4)"
-        )
-    typer.echo(f"deploys {model_id} as the live endpoint, behind Modal's proxy auth")
+    return served
+
+
+def _serving_app(served: list[live.Served], mode: str, shape: str | None = None) -> Any:
+    """The serving module, loaded for these settings. It reads them when imported."""
+    import importlib
+
+    os.environ["FLYWHEEL_SERVE_MODE"] = mode
+    os.environ["FLYWHEEL_SERVE_LIVE"] = live.encode(served)
+    os.environ["FLYWHEEL_SERVE_SHAPE"] = shape or ""
+    os.environ.pop("FLYWHEEL_SERVE_WEIGHTS", None)
+    from flywheel.serve import modal_app
+
+    wanted = (mode == "live", live.decode(live.encode(served)), shape)
+    if (modal_app.LIVE, modal_app.SERVED, shape and modal_app.SHAPE) != wanted:
+        modal_app = importlib.reload(modal_app)
+    return modal_app
+
+
+def _fetch_adapters(served: list[live.Served], data_dir: Path) -> None:
+    """Put each version's adapter in the weights volume, from Together, if it isn't there."""
+    from flywheel.evals import modal_host
+
+    deployed = False
+    for each in served:
+        key = f"adapters/{each.run}"
+        try:
+            entries = modal_host.volume.listdir(key)
+        except Exception:  # not there yet
+            entries = []
+        if any(entry.path.endswith(".complete") for entry in entries):
+            continue
+        state = training.TrainingState.load(training.run_dir(data_dir, each.run) / "state.json")
+        if state.job_id is None:
+            raise typer.BadParameter(f"{each.run} has no training job to fetch its adapter from")
+        with _training_errors():
+            url = _together().download_url(state.job_id, "adapter")
+        if not deployed:
+            modal_host.app.deploy()
+            deployed = True
+        modal_host.fetch.remote(key, url=url)
+        typer.echo(f"fetched {each.run}'s adapter into the weights volume")
+
+
+def _serve_live(data_dir: Path) -> str:
+    """Deploy the endpoint for what the registry says is live, in every language.
+
+    Called when a version goes live or is rolled back. With nothing live, the endpoint
+    is stopped. Returns what was done.
+    """
+    served = _live_served(data_dir)
+    if not served:
+        return _stop_serving()
+    _serve_key()
+    modal_app = _serving_app(served, "live")
+    if modal_app.SHAPE == "adapters":
+        _fetch_adapters(served, data_dir)
+    modal_app.app.deploy()
+    names = ", ".join(f"{s.target} ({s.run})" for s in served)
+    return f"the endpoint serves {names}, as {modal_app.SHAPE}"
+
+
+def _stop_serving() -> str:
+    """Stop the live endpoint and its list, so neither can be woken until the next deploy."""
+    import subprocess
+
+    stopped = subprocess.run(
+        ["modal", "app", "stop", "flywheel-serve", "--yes"], capture_output=True, text=True
+    )
+    if stopped.returncode != 0:  # already stopped, or never deployed
+        return f"nothing is live in any language; stopping the endpoint said: {stopped.stderr}"
+    return "nothing is live in any language, so the endpoint is stopped"
+
+
+@serve_app.command("deploy")
+def serve_deploy(yes: Confirm = False, data_dir: DataDir = Path("data")) -> None:
+    """Deploy the live endpoint: each language's live version, under its language code.
+
+    Merged while one language is live, adapters on the shared base from the second.
+    Deploying costs nothing until a request wakes it. Every route needs Modal's proxy
+    auth, and the vLLM key in `.cache/serve-key`. The daily job deploys on its own
+    whenever a version goes live or is rolled back.
+    """
+    served = _live_served(data_dir)
+    if not served:
+        raise typer.BadParameter("no version is live in any language; nothing to serve")
+    shape = live.shape_for(len(served))
+    for each in served:
+        typer.echo(f"{each.target}: {each.run}")
+    typer.echo(f"deploys these as the live endpoint ({shape}), behind Modal's proxy auth")
     if not yes:
         typer.echo("Nothing was deployed. Pass --yes to deploy.")
         return
-    _serve_key()
-    os.environ["FLYWHEEL_SERVE_MODE"] = "live"
-    os.environ["FLYWHEEL_SERVE_WEIGHTS"] = model_id
-    os.environ["FLYWHEEL_SERVE_LANGUAGE"] = record.language
+    typer.echo(_serve_live(data_dir))
     import modal
 
     from flywheel.serve import modal_app
 
-    if not modal_app.LIVE or (model_id, record.language) != (
-        modal_app.WEIGHTS_KEY,
-        modal_app.LANGUAGE,
-    ):
-        raise typer.BadParameter(
-            "the serving app was loaded with other settings; deploy on its own"
-        )
-    modal_app.app.deploy()
     url = modal.Cls.from_name(modal_app.APP_NAME, "Snapshot")().serve.get_web_url()
-    typer.echo(f"live at {url}. The vLLM key is in {SERVE_KEY}.")
+    listed = modal.Function.from_name(modal_app.APP_NAME, "live_languages").get_web_url()
+    typer.echo(f"live at {url}; its languages at {listed}. The vLLM key is in {SERVE_KEY}.")
+
+
+SMOKE_SENTENCES = 10  # per language, from FLORES devtest
+
+
+@serve_app.command("smoke")
+def serve_smoke(
+    adapters: Annotated[
+        bool,
+        typer.Option("--adapters", help="Serve as adapters, even with one language live."),
+    ] = False,
+    yes: Confirm = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Deploy a test copy of the live endpoint, try every route once, and stop it.
+
+    Reads the list of live languages, asks each language's model by its code for a few
+    FLORES sentences, and with adapters checks that the old model name is refused, so
+    nothing can reach the untrained base. One cold start, on its own app: the live
+    endpoint is never touched.
+    """
+    from flywheel.evals import metrics
+    from flywheel.serve import coldstart
+
+    served = _live_served(data_dir)
+    if not served:
+        raise typer.BadParameter("no version is live in any language; nothing to serve")
+    shape: live.Shape = "adapters" if adapters else live.shape_for(len(served))
+    modal_app = _serving_app(served, "test", shape)
+    if modal_app.LIVE:
+        raise typer.BadParameter("the serving app loaded in live mode; run this on its own")
+    requests = len(served) * SMOKE_SENTENCES + 1
+    worst = coldstart.worst_start_usd(
+        float(modal_app.START_TIMEOUT_SECONDS), requests, modal_app.usd_per_second()
+    )
+    typer.echo(
+        f"one start of {', '.join(f'{s.target} ({s.run})' for s in served)} as {shape}, "
+        f"on {modal_app.APP_NAME}, {requests} answers: ${worst:.2f} at most."
+    )
+    if not yes:
+        typer.echo("Nothing was started. Pass --yes to run this.")
+        return
+    segments = {
+        each.target: judging.choose_segments(
+            read_jsonl(data_dir / "eval" / f"{_eval_set(each)}.jsonl", EvalSegment),
+            SMOKE_SENTENCES,
+            "flywheel-v1|smoke",
+        )
+        for each in served
+    }
+    key = _serve_key()
+    import modal
+
+    if shape == "adapters":
+        _fetch_adapters(served, data_dir)
+    modal_app.app.deploy()
+    results: dict[str, Any] = {"shape": shape, "served": [s.run for s in served]}
+    try:
+        url = str(modal.Cls.from_name(modal_app.APP_NAME, "Snapshot")().serve.get_web_url())
+        listed_url = modal.Function.from_name(modal_app.APP_NAME, "live_languages").get_web_url()
+        with httpx.Client() as client:
+            listed = client.get(str(listed_url), timeout=120).raise_for_status().json()
+            results["listed"] = listed["languages"]
+            typer.echo(f"list: {json.dumps(listed['languages'])}")
+            expected = sorted(s.target for s in served)
+            if [entry["model"] for entry in listed["languages"]] != expected:
+                raise typer.BadParameter(f"the list doesn't name {expected}")
+            probe = coldstart.Probe(
+                client, url, key, live.LEGACY_NAME, float(modal_app.START_TIMEOUT_SECONDS)
+            )
+            results["ready_s"] = round(probe.ready(), 1)
+            typer.echo(f"ready in {results['ready_s']}s")
+            for entry in listed["languages"]:
+                chosen = segments[entry["target"]]
+                answers, seconds = [], []
+                for segment in chosen:
+                    text, took = probe.translate(translating.build_prompt(segment), entry["model"])
+                    answers.append(text)
+                    seconds.append(took)
+                score = metrics.chrf(
+                    metrics.chrf_stats(answers, [segment.reference for segment in chosen])
+                )
+                results[entry["target"]] = {
+                    "chrf": round(score, 2),
+                    "median_s": round(statistics.median(seconds), 2),
+                    "answers": answers[:3],
+                }
+                typer.echo(
+                    f"{entry['target']}: chrF++ {score:.2f} on {len(chosen)} sentences, "
+                    f"{statistics.median(seconds):.1f}s a warm answer; first: {answers[0]!r}"
+                )
+            if shape == "adapters":
+                refused = client.post(
+                    f"{url}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "model": live.LEGACY_NAME,
+                        "messages": [{"role": "user", "content": "Good morning."}],
+                    },
+                    timeout=60,
+                )
+                results["legacy_name_status"] = refused.status_code
+                typer.echo(f"the old name {live.LEGACY_NAME!r} answers {refused.status_code}")
+                if refused.status_code != 404:
+                    raise typer.BadParameter("with adapters, the old model name must be refused")
+    finally:
+        modal_app.app_stop()
+        typer.echo(f"stopped {modal_app.APP_NAME}")
+    write_json(data_dir / "serve" / f"smoke-{shape}.json", results)
+
+
+def _eval_set(each: live.Served) -> str:
+    return languages.load().target(each.target).eval_set("devtest")
 
 
 # Saved answers from each merged model's own eval, to compare the adapters with.
@@ -1399,7 +1593,13 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
         return f"{plan.name_prefix}-{len(taken) + 1}"
 
     def write_configs(name: str, digest: str, against: str | None) -> None:
-        cycle_configs.write_all(root / "configs", plan, name, digest, against)
+        human = cycle_configs.release_check(
+            plan.gate.human_check, against is None, _judge_trusted(data_dir, code)
+        )
+        cycle_configs.write_all(root / "configs", plan, name, digest, against, human)
+
+    def human_check_of(name: str) -> bool | str:
+        return RunConfig.from_toml(paths(name).run).gate.human_check
 
     def estimate_training(name: str) -> float:
         config = RunConfig.from_toml(paths(name).run)
@@ -1433,7 +1633,7 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
             return False
         return True
 
-    def gate_step(name: str) -> "gate.Outcome":
+    def gated(name: str) -> "gate.Outcome":
         run = paths(name)
         position = POSITION_CONFIG if code == _first() else None
         promote(name, run.eval, run.guard, position, data_dir)
@@ -1447,7 +1647,41 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
             return "pass"
         return "fail" if failed else "waiting"
 
-    def write_audit(name: str) -> str:
+    def gate_step(name: str) -> "gate.Outcome":
+        """The gate, and the speaker's check before release when the run needs one.
+
+        The check goes to the rater app as round `gate-<run>`, the same sentences and
+        rule as an audit, and the gate is applied again once a speaker has finished it.
+        """
+        outcome = gated(name)
+        if outcome != "waiting" or human_check_of(name) is not True:
+            return outcome
+        run = paths(name)
+        rival = next(m.id for m in EvalConfig.from_toml(run.eval).models if m.role == "compare")
+        round_name = f"gate-{name}"
+        try:
+            app = _rater_app()
+            if app is None:
+                typer.echo(f"{name}'s check before release needs the rater app, which isn't up")
+                return "waiting"
+            rows = rate_export(
+                round_name, [run.eval], f"{cycle_configs.model_id(name)},{rival}", data_dir
+            )
+            app.publish(round_name, code, "gate", rater_client.items(rows), 1)
+            if not _collect_round(app, round_name, data_dir):
+                typer.echo(f"{name}'s check before release is round {round_name} in the rater app")
+                return "waiting"
+        except Exception as err:  # the round and its scores stay in the app; try again next pass
+            typer.echo(f"couldn't reach the rater app for {round_name}: {err}")
+            return "waiting"
+        outcome = gated(name)
+        if outcome != "waiting":
+            app.close_round(round_name)
+        return outcome
+
+    def write_audit(name: str) -> str | None:
+        if human_check_of(name) != "after":
+            return None
         run = paths(name)
         rival = next(m.id for m in EvalConfig.from_toml(run.eval).models if m.role == "compare")
         round_name = f"audit-{name}"
@@ -1500,7 +1734,7 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
         training_status=training_status,
         evaluate=evaluate,
         gate=gate_step,
-        go_live=lambda name: serve_deploy(name, True, data_dir),
+        go_live=lambda name: typer.echo(_serve_live(data_dir)),
         write_audit=write_audit,
         audit_done=audit_done,
         spent_this_month=lambda: ledger.spent_in_month(ledger_path),
@@ -1529,6 +1763,20 @@ def _collect_round(app: "rater_client.RaterApp", round_name: str, data_dir: Path
     return True
 
 
+def _judge_trusted(data_dir: Path, code: str) -> bool | None:
+    """Whether round 1 showed the judge agrees with this language's speakers.
+
+    None for a language with no round 1, such as one added before 0025.
+    """
+    from flywheel.cycle.onboarding import OnboardingState
+
+    path = layout.onboarding_path(data_dir, code)
+    if not path.exists():
+        return None
+    judge = OnboardingState.load(path).judge
+    return judge.trusted if judge is not None else None
+
+
 def _cycle_languages(only: str | None) -> list[languages.Language]:
     """The languages a pass covers: every live or onboarding one, or the one asked for."""
     if only is not None:
@@ -1552,7 +1800,12 @@ def _write_round(round_name: str, rows: list[rating.SheetRow], data_dir: Path) -
 
 
 def _onboarding_steps(
-    code: str, config: CycleConfig, data_dir: Path, cache_dir: Path = Path(".cache")
+    code: str,
+    config: CycleConfig,
+    data_dir: Path,
+    cache_dir: Path = Path(".cache"),
+    spend: bool = False,
+    refresh: Callable[[], None] = lambda: None,
 ) -> Any:
     """The real work behind each stage of a new language's onboarding."""
     from flywheel.cycle import configs as cycle_configs
@@ -1695,6 +1948,46 @@ def _onboarding_steps(
             for name in (baseline_round, teacher_round):
                 app.close_round(name)
 
+    def first_version_stands() -> "tuple[onboarding.FirstVersion, str] | None":
+        registry = _registry(data_dir)
+        try:
+            current = registry.live(code)
+            if current is not None:
+                return "live", current.id
+            for record in registry.models(language=code):
+                if any(c.reason.startswith(GATE_FAILED) for c in registry.history(record.id)):
+                    return "failed", record.id
+        finally:
+            registry.close()
+        return None
+
+    def first_version() -> "tuple[onboarding.FirstVersion, str]":
+        """The language's first pass of the cycle: no votes needed, the teacher's data."""
+        from flywheel.cycle.config import plan
+        from flywheel.cycle.run import Settings, advance
+
+        if (known := first_version_stands()) is not None:
+            return known
+        first_plan = plan(config, code)
+        run_settings = Settings(
+            min_new_votes=0,
+            monthly_usd=config.budget.monthly_usd,
+            eval_usd=config.budget.eval_usd,
+            spend=spend,
+            language_usd=first_plan.monthly_usd,
+        )
+        state = advance(
+            layout.state_path(data_dir, code),
+            _cycle_steps(first_plan, refresh, data_dir),
+            run_settings,
+        )
+        for message in run_settings.messages:
+            typer.echo(f"{code}: {message}")
+        if (known := first_version_stands()) is not None:
+            return known
+        said = run_settings.messages[-1] if run_settings.messages else f"at {state.stage}"
+        return "waiting", said
+
     return onboarding.Steps(
         prepare=prepare,
         baseline=baseline,
@@ -1703,6 +1996,7 @@ def _onboarding_steps(
         publish_round1=publish_round1,
         collect_round1=collect_round1,
         close_round1=close_round1,
+        first_version=first_version,
         spent_this_month=lambda: ledger.spent_in_month(ledger_path),
         spent_on_language=lambda: ledger.spent_in_month(ledger_path, language=code),
         record_spend=lambda kind, usd: ledger.record(
@@ -1761,8 +2055,18 @@ def cycle(
     settings = CycleConfig.from_toml(config)
     _require_migrated(data_dir)
     chosen = _cycle_languages(language)
-    plans = [plan(settings, lang.code) for lang in chosen if lang.status == "live"]
-    joining = [lang for lang in chosen if lang.status == "onboarding"]
+    # A language whose onboarding reached a live version is carried like a live one.
+    graduated = [
+        lang
+        for lang in chosen
+        if lang.status == "onboarding"
+        and onboarding.OnboardingState.load(layout.onboarding_path(data_dir, lang.code)).stage
+        == "live"
+    ]
+    plans = [
+        plan(settings, lang.code) for lang in chosen if lang.status == "live" or lang in graduated
+    ]
+    joining = [lang for lang in chosen if lang.status == "onboarding" and lang not in graduated]
     for lang in chosen:
         if lang.status == "paused":
             typer.echo(f"{lang.code}: paused")
@@ -1804,7 +2108,7 @@ def cycle(
         )
         found = onboarding.advance(
             layout.onboarding_path(data_dir, lang.code),
-            _onboarding_steps(lang.code, settings, data_dir),
+            _onboarding_steps(lang.code, settings, data_dir, spend=yes, refresh=refresh),
             joined,
         )
         for message in joined.messages:
@@ -1819,6 +2123,7 @@ def status(
 ) -> None:
     """Where the loop stands: each language's live version, stage and log, and the spending."""
     from flywheel.cycle import ledger
+    from flywheel.cycle.onboarding import OnboardingState
     from flywheel.cycle.run import CycleState
 
     settings = CycleConfig.from_toml(config)
@@ -1842,8 +2147,9 @@ def status(
         here = ledger.spent_in_month(ledger_path, language=code)
         typer.echo(f"{name} ({code}), {known.get(code).status if code in known else 'no file'}")
         joining = code in known and known.get(code).status == "onboarding"
+        onboarding_state = OnboardingState.load(layout.onboarding_path(data_dir, code))
         typer.echo(f"  live: {record.id if record else 'none'}")
-        if not joining:
+        if not joining or onboarding_state.stage in ("first", "live"):
             typer.echo(f"  stage: {state.stage}" + (f" ({state.run})" if state.run else ""))
         typer.echo(f"  spent this month: ${here:.2f}" + (f" of ${cap:.2f}" if cap else ""))
         if state.stage == "audit" and state.run:
@@ -1854,9 +2160,6 @@ def status(
         for line in state.log[-10:]:
             typer.echo(f"    {line}")
         if joining:
-            from flywheel.cycle.onboarding import OnboardingState
-
-            onboarding_state = OnboardingState.load(layout.onboarding_path(data_dir, code))
             typer.echo(f"  onboarding: at {onboarding_state.stage}")
             for line in onboarding_state.log[-10:]:
                 typer.echo(f"    {line}")
@@ -1902,25 +2205,9 @@ def audit_decide(
         restored = registry.rollback(model_id, "audit failed: human", evidence)
     finally:
         registry.close()
-    if language != _first():
-        # Nothing of this language is served until the adapter endpoint (0025, step 4).
-        found = f"{restored.id} is its live version again" if restored else "it has none live"
-        typer.echo(
-            f"{model_id} failed its audit; {found}. {languages.name(_first())} is untouched."
-        )
-        return
-    if restored is not None:
-        serve_deploy(restored.id, True, data_dir)
-        typer.echo(f"{model_id} failed its audit; {restored.id} is live again")
-        return
-    os.environ["FLYWHEEL_SERVE_MODE"] = "live"
-    from flywheel.serve import modal_app
-
-    modal_app.app_stop()
-    typer.echo(
-        f"{model_id} failed its audit and no earlier version exists. The endpoint is stopped; "
-        "set HOUSE_MODEL_ENABLED to false in the app."
-    )
+    name = languages.name(language)
+    found = f"{restored.id} is live again" if restored else f"{name} has no version live now"
+    typer.echo(f"{model_id} failed its audit; {found}. {_serve_live(data_dir)}.")
 
 
 language_app = typer.Typer(
@@ -1930,8 +2217,8 @@ app.add_typer(language_app, name="language")
 
 NEW_LANGUAGE = """\
 # {name}, added with `flywheel language add` on {day}. See docs/decisions/0025.
-# The daily job carries it through the baseline, the teacher and the first speaker round,
-# spending at most what this file and configs/cycle.toml allow.
+# The daily job carries it through the baseline, the teacher, the first speaker round and
+# its first version to live, spending at most what this file and configs/cycle.toml allow.
 
 code = "{code}"
 name = "{name}"
@@ -2004,9 +2291,15 @@ def language_add(
         "teacher passes."
     )
     typer.echo(
-        f"  then the first training, priced by Together before it starts, plus "
-        f"${settings.budget.eval_usd:.2f} to evaluate it, once the shared adapter endpoint "
-        "can serve it"
+        f"  first version: trained on the teacher's pairs, up to "
+        f"${settings.run.max_cost_usd:.2f} as Together prices it before it starts, plus "
+        f"${settings.budget.eval_usd:.2f} to evaluate it. It stops here unless it passes the "
+        "gate."
+    )
+    typer.echo(
+        f"  round 2 in the rater app: {settings.evaluation.audit_sentences} sentences from the "
+        "first version and the base for a speaker, free. A pass puts it live on the shared "
+        "endpoint."
     )
     typer.echo(f"  at most ${added.settings.monthly_usd:.2f} a month on {code}, from default.toml")
     if not yes:

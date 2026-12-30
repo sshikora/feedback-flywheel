@@ -57,7 +57,7 @@ class RatingSettings(Settings):
 
 
 class EvalConfig(Settings):
-    name: str = Field(pattern=r"^[a-z0-9-]+$")
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]*$")
     purpose: Literal["baseline", "candidate"] = Field(
         default="baseline",
         description=(

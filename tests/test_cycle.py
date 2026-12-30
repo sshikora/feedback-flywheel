@@ -18,6 +18,7 @@ class World:
     evaluated: bool = True
     gate: str = "pass"
     audited: bool = False
+    audit_where: str | None = "sheet at audit.csv"
     spent: float = 0.0
     calls: list[str] = field(default_factory=list)
     spends: list[tuple[str, str, float]] = field(default_factory=list)
@@ -46,7 +47,7 @@ class World:
             evaluate=call("evaluate", lambda: self.evaluated),
             gate=call("gate", lambda: self.gate),
             go_live=call("go_live"),
-            write_audit=call("audit_sheet", "sheet at audit.csv"),
+            write_audit=call("audit_sheet", lambda: self.audit_where),
             audit_done=call("audit_done", lambda: self.audited),
             spent_this_month=lambda: self.spent,
             record_spend=spend,
@@ -112,6 +113,47 @@ def test_a_run_goes_from_votes_to_live_across_several_passes(tmp_path):
     state = advance(path, world.steps(), settings())
     assert (state.stage, state.run) == ("idle", None)
     assert CycleState.load(path).stage == "idle"
+
+
+def test_a_version_checked_before_release_goes_live_with_no_audit_after(tmp_path):
+    world = World(training="completed", audit_where=None)
+    state = advance(tmp_path / "state.json", world.steps(), settings())
+    assert (state.stage, state.run) == ("idle", None)
+    assert "go_live" in world.calls and "audit_done" not in world.calls
+    assert "passed the gate, with a speaker's check, and is live" in " ".join(state.log)
+
+
+@pytest.mark.parametrize(
+    ("configured", "first", "trusted", "chosen"),
+    [
+        (True, True, True, True),  # every first version is checked before release
+        ("after", True, None, True),
+        (True, False, False, True),  # a judge the speakers didn't back keeps the check
+        ("after", False, False, True),
+        (True, False, True, "after"),  # once the judge is shown to agree, audit after
+        (True, False, None, True),  # no round 1: the setting holds
+        ("after", False, None, "after"),  # Cebuano, added before 0025
+        (False, False, True, False),
+    ],
+)
+def test_the_check_before_release(configured, first, trusted, chosen):
+    from flywheel.cycle.configs import release_check
+
+    assert release_check(configured, first, trusted) == chosen
+
+
+def test_the_cycles_own_run_names_load_as_eval_configs(tmp_path):
+    """Run names carry the base model's version, so they have dots."""
+    from flywheel.cycle import configs
+    from flywheel.cycle.config import CycleConfig, plan
+    from flywheel.evals.config import EvalConfig
+
+    config = plan(CycleConfig.from_toml(Path("configs/cycle.toml")), "ceb")
+    name = f"{config.name_prefix}-1"
+    assert "." in name
+    paths = configs.write_all(tmp_path, config, name, "a" * 64, "qwen3.5-9b-sft-teacher-1")
+    assert EvalConfig.from_toml(paths.eval).name == f"{name}-on-flores200-devtest-en-ceb"
+    assert EvalConfig.from_toml(paths.guard).eval_set == "flores200-dev-en-ceb"
 
 
 def test_a_failed_gate_keeps_the_new_version_offline(tmp_path):
@@ -184,7 +226,7 @@ def test_the_written_configs_load_and_meet_the_live_version(tmp_path):
     ("new", "old", "outcome"), [((5, 5), (3, 3), "pass"), ((2, 2), (5, 5), "fail")]
 )
 def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
-    tmp_path, monkeypatch, new, old, outcome
+    tmp_path, monkeypatch, new, old, outcome, no_real_deploys
 ):
     from datetime import UTC, datetime
 
@@ -234,9 +276,6 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
                 )
             )
     write_jsonl(data / "ratings" / "audit-v2" / "ratings-speaker-1.jsonl", rows)
-    deployed: list[str] = []
-    monkeypatch.setattr(cli, "serve_deploy", lambda model, yes, data_dir: deployed.append(model))
-
     result = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
     assert result.exit_code == 0, result.output
     registry = Registry(data / "registry" / "registry.sqlite")
@@ -245,11 +284,11 @@ def test_an_audit_keeps_a_good_version_and_rolls_back_a_worse_one(
     if outcome == "pass":
         assert "passed its audit" in result.output
         assert live is not None and live.id == "v2"
-        assert deployed == []
+        assert no_real_deploys == []
     else:
         assert "v1 is live again" in result.output
         assert live is not None and live.id == "v1"
-        assert deployed == ["v1"]
+        assert no_real_deploys == ["ceb:v1"]
     again = CliRunner().invoke(cli.app, ["audit", "decide", "v2", "--data-dir", str(data)])
     assert "already decided" in again.output
 

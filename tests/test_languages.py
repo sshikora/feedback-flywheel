@@ -251,8 +251,8 @@ def test_promoting_and_rolling_back_a_second_language_leaves_cebuano_live(tmp_pa
     registry.close()
 
 
-def test_a_failed_audit_in_a_second_language_never_redeploys_or_stops_cebuano(
-    tmp_path, two_languages, monkeypatch
+def test_a_failed_audit_in_a_second_language_redeploys_with_cebuano_unchanged(
+    tmp_path, two_languages, no_real_deploys
 ):
     from flywheel.cycle import configs
 
@@ -275,27 +275,27 @@ def test_a_failed_audit_in_a_second_language_never_redeploys_or_stops_cebuano(
         for model_id, score in (("flywheel/tst-2", 2), ("flywheel/tst-1", 5))
     ]
     write_jsonl(data / "ratings" / "audit-tst-2" / "ratings-speaker-1.jsonl", rows)
-    touched: list[str] = []
-    monkeypatch.setattr(cli, "serve_deploy", lambda model, yes, data_dir: touched.append(model))
-
     output = invoke("audit", "decide", "tst-2", "--data-dir", data)
-    assert "tst-1 is its live version again" in output
-    assert "Cebuano is untouched" in output
-    assert touched == []
+    assert "tst-1 is live again" in output
+    assert no_real_deploys == ["ceb:ceb-1,tst:tst-1"]
     registry = Registry(data / "registry" / "registry.sqlite")
     assert (registry.live("ceb").id, registry.live("tst").id) == ("ceb-1", "tst-1")
     registry.close()
 
 
-def test_the_endpoint_serves_only_the_first_languages_model_for_now(tmp_path, two_languages):
+def test_the_endpoint_serves_every_languages_live_version(tmp_path, two_languages, no_real_deploys):
     registry = Registry(tmp_path / "registry" / "registry.sqlite")
     live(registry, model("tst-1", "tst"))
     registry.close()
-    result = CliRunner().invoke(
-        cli.app, ["serve", "deploy", "tst-1", "--yes", "--data-dir", str(tmp_path)]
-    )
-    assert result.exit_code != 0
-    assert "step 4" in result.output
+    shown = invoke("serve", "deploy", "--data-dir", tmp_path)
+    assert "tst: tst-1" in shown and "(merged)" in shown and "Nothing was deployed" in shown
+    assert no_real_deploys == []
+
+    registry = Registry(tmp_path / "registry" / "registry.sqlite")
+    live(registry, model("ceb-1", "ceb"))
+    registry.close()
+    shown = invoke("serve", "deploy", "--data-dir", tmp_path)
+    assert "ceb: ceb-1" in shown and "tst: tst-1" in shown and "(adapters)" in shown
 
 
 def test_each_language_has_its_own_stage_and_cap_in_one_budget(tmp_path, two_languages):

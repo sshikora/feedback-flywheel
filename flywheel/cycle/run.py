@@ -68,8 +68,9 @@ class Steps:
     """Translate, judge and report. True once the results are complete."""
     gate: Callable[[str], Literal["pass", "fail", "waiting"]]
     go_live: Callable[[str], None]
-    write_audit: Callable[[str], str]
-    """Send out the blind audit, and say where it went."""
+    write_audit: Callable[[str], str | None]
+    """Send out the blind audit, and say where it went. None: the run's gate already
+    had a speaker's check before release, so there is no audit after it."""
     audit_done: Callable[[str], bool]
     spent_this_month: Callable[[], float]
     """On every language, against the shared budget."""
@@ -140,6 +141,11 @@ def advance(state_path: Path, steps: Steps, settings: Settings) -> CycleState:
                 return state
             steps.go_live(state.run)
             where = steps.write_audit(state.run)
+            if where is None:
+                say(f"{state.run} passed the gate, with a speaker's check, and is live")
+                state.stage, state.run = "idle", None
+                state.save(state_path)
+                return state
             state.stage = "audit"
             say(f"{state.run} passed the gate and is live; audit {where}")
         elif state.stage == "audit":

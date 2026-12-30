@@ -6,8 +6,8 @@ flores = "ceb_Latn"
 status = "live"
 # Data from before languages were config (docs/decisions/0025) is Cebuano's: the
 # registry's models, the cycle's state and spending, teacher translations and imported
-# corpora. Until the shared adapter endpoint (0025, step 4), the live endpoint serves
-# this language's merged model.
+# corpora. While it is the only language live, the shared endpoint serves its merged
+# model; from the second, an adapter (0025, step 4).
 first = true
 
 [cycle]

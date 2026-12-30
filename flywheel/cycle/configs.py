@@ -9,6 +9,7 @@ the run config shows the gate was set before training.
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from flywheel.cycle.config import LanguagePlan, Onboarding
 from flywheel.languages import Language
@@ -46,13 +47,35 @@ def _string(value: str) -> str:
     return json.dumps(value)
 
 
-def run_toml(plan: LanguagePlan, name: str, dataset: str) -> str:
+def release_check(
+    configured: bool | Literal["after"], first: bool, judge_trusted: bool | None
+) -> bool | Literal["after"]:
+    """The speaker's check a run gets, from the language's setting and what is known.
+
+    - A language's first version always gets the check before release.
+    - A judge that didn't agree with the language's speakers in round 1 keeps it
+      before release for every version.
+    - The default, before release, lasts until round 1 has shown the judge agrees;
+      then a version goes live on the automated checks and is audited after.
+    - Otherwise the language's setting holds. A language added before 0025 has no
+      round 1, so its setting holds as written.
+    """
+    if first or judge_trusted is False:
+        return True
+    if configured is True and judge_trusted:
+        return "after"
+    return configured
+
+
+def run_toml(
+    plan: LanguagePlan,
+    name: str,
+    dataset: str,
+    human_check: bool | Literal["after"] | None = None,
+) -> str:
     template, hp, gate = plan.config.run, plan.config.run.hyperparameters, plan.gate
-    human = (
-        _string(gate.human_check)
-        if isinstance(gate.human_check, str)
-        else str(gate.human_check).lower()
-    )
+    chosen = gate.human_check if human_check is None else human_check
+    human = _string(chosen) if isinstance(chosen, str) else str(chosen).lower()
     lines = [
         "# Written by flywheel cycle before training. Do not edit: the registry holds its hash.",
         f"name = {_string(name)}",
@@ -130,10 +153,15 @@ def write_once(path: Path, text: str) -> None:
 
 
 def write_all(
-    root: Path, plan: LanguagePlan, name: str, dataset: str, against: str | None
+    root: Path,
+    plan: LanguagePlan,
+    name: str,
+    dataset: str,
+    against: str | None,
+    human_check: bool | Literal["after"] | None = None,
 ) -> RunPaths:
     paths = RunPaths.under(root, name)
-    write_once(paths.run, run_toml(plan, name, dataset))
+    write_once(paths.run, run_toml(plan, name, dataset, human_check))
     write_once(paths.eval, eval_toml(plan, name, against, plan.eval_set))
     write_once(paths.guard, eval_toml(plan, name, against, plan.gate.guard_set))
     return paths

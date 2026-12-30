@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from flywheel.cli import app
 from flywheel.registry.store import Registry
 from flywheel.schema import ModelRecord
-from flywheel.serve import coldstart
+from flywheel.serve import coldstart, live
 
 
 class Clock:
@@ -114,6 +114,109 @@ def test_only_a_model_that_passed_the_gate_can_be_deployed(tmp_path):
         )
     )
     registry.close()
-    result = CliRunner().invoke(app, ["serve", "deploy", "cand-1", "--data-dir", str(tmp_path)])
+    result = CliRunner().invoke(app, ["serve", "deploy", "--yes", "--data-dir", str(tmp_path)])
     assert result.exit_code != 0
-    assert "candidate" in result.output
+    assert "no version is live" in result.output
+
+
+# --- what the live endpoint serves ---
+
+
+def served(target: str, run: str) -> live.Served:
+    return live.Served(target, "en", target.title(), "English", run)
+
+
+def test_one_language_is_served_merged_and_answers_to_its_code_and_the_old_name():
+    from flywheel.serve import live
+
+    only = [served("ceb", "ceb-3")]
+    assert live.shape_for(1) == "merged"
+    args = live.model_args(only, "merged", "/weights", "hf--base", 64)
+    assert args == ["/weights/ceb-3", "--served-model-name", "flywheel", "ceb"]
+
+
+def test_from_the_second_language_every_language_is_an_adapter_on_the_base():
+    from flywheel.serve import live
+
+    both = [served("ilo", "ilo-1"), served("ceb", "ceb-3")]
+    assert live.shape_for(2) == "adapters"
+    args = live.model_args(both, "adapters", "/weights", "hf--base", 64)
+    assert args[:3] == ["/weights/hf--base", "--served-model-name", "base"]
+    assert "flywheel" not in args  # the old name would reach the untrained base
+    modules = args[args.index("--lora-modules") + 1 :]
+    assert modules == ["ilo=/weights/adapters/ilo-1", "ceb=/weights/adapters/ceb-3"]
+    assert args[args.index("--max-loras") + 1] == "2"
+    with pytest.raises(ValueError):
+        live.model_args(both, "merged", "/weights", "hf--base", 64)
+    with pytest.raises(ValueError):
+        live.shape_for(0)
+
+
+def test_the_published_list_names_languages_and_models_but_never_versions():
+    from flywheel.serve import live
+
+    both = [served("ilo", "ilo-1"), served("ceb", "ceb-3")]
+    listed = live.published(both)
+    assert [entry["target"] for entry in listed] == ["ceb", "ilo"]
+    assert listed[0] == {
+        "source": "en",
+        "target": "ceb",
+        "sourceName": "English",
+        "targetName": "Ceb",
+        "model": "ceb",
+    }
+    assert "ceb-3" not in str(listed)
+    assert live.decode(live.encode(both)) == sorted(both, key=lambda s: s.target)
+    assert live.parse_shape("") is None
+    with pytest.raises(ValueError):
+        live.parse_shape("sideways")
+
+
+def test_the_serving_app_serves_what_the_deploy_chose(monkeypatch):
+    import importlib
+
+    from flywheel.serve import live, modal_app
+
+    both = [served("ceb", "ceb-3"), served("tst", "tst-1")]
+    monkeypatch.setenv("FLYWHEEL_SERVE_MODE", "test")
+    monkeypatch.setenv("FLYWHEEL_SERVE_LIVE", live.encode(both))
+    monkeypatch.delenv("FLYWHEEL_SERVE_SHAPE", raising=False)
+    loaded = importlib.reload(modal_app)
+    try:
+        assert (loaded.APP_NAME, loaded.SHAPE, loaded.WEIGHTS_KEY) == (
+            "flywheel-serve-test",
+            "adapters",
+            loaded.BASE_KEY,
+        )
+        command = loaded._command(sleep_mode=True)
+        assert "ceb=/weights/adapters/ceb-3" in command and "--enable-sleep-mode" in command
+        assert loaded.DEPLOY_ENV["FLYWHEEL_SERVE_LIVE"] == live.encode(both)
+        assert loaded.live_languages.local() == {"languages": live.published(both)}
+    finally:
+        monkeypatch.delenv("FLYWHEEL_SERVE_LIVE")
+        monkeypatch.delenv("FLYWHEEL_SERVE_MODE")
+        importlib.reload(modal_app)
+
+
+def test_the_smoke_test_shows_its_cost_and_starts_nothing_without_yes(tmp_path):
+    registry = Registry(tmp_path / "registry" / "registry.sqlite")
+    record = ModelRecord(
+        id="qwen3.5-9b-sft-teacher-1",
+        language="ceb",
+        base_model="Org/Base",
+        method="sft",
+        dataset_hash="0" * 64,
+        run_config="configs/runs/x.toml",
+        run_config_hash="1" * 64,
+        provider="together",
+        cost_usd=4.0,
+        status="candidate",
+        created_at=datetime(2026, 12, 11, tzinfo=UTC),
+    )
+    registry.register(record)
+    registry.transition(record.id, "challenger", "passed", {})
+    registry.close()
+    result = CliRunner().invoke(app, ["serve", "smoke", "--adapters", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "ceb (qwen3.5-9b-sft-teacher-1) as adapters, on flywheel-serve-test" in result.output
+    assert "Nothing was started" in result.output

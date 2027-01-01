@@ -176,9 +176,18 @@ A small web app for native speakers to score and correct model output, in `flywh
 - **Quality checks.** The queue hides known-good and deliberately wrong translations. A rater who misses them is excluded from that round. At least one rater scores the evaluation set twice, a few weeks apart, and reports show agreement within and between raters. The exclusion rule and minimum agreement are set before each round starts.
 - **Scoring.** A sentence's score is the mean across raters, and a model's score is the mean across sentences, with bootstrap intervals over sentences. Every rater scores the same outputs, so a harsh rater affects all models equally. Per-rater means are still reported.
 - **Service boundary.** The rater app is a separate FastAPI app from `flywheel/api/`, with only task and submit routes. The event and registry routes are never exposed publicly.
-- **Privacy.** Raters get a pseudonymous `rater_id` and a random invite token, stored hashed. The app stores no names or email addresses. Its database lives outside the repo. Raters see public text only (`docs/decisions/0009`).
+- **Privacy.** Raters get a pseudonymous `rater_id` and a random invite token, stored hashed. The app stores no names. An email address is optional, for signing in and for notes, and it stays in the rater app's database, never in exports, events or the repo (`docs/decisions/0026`). Its database lives outside the repo. Raters see public text only (`docs/decisions/0009`).
 - **Hosting.** The cheapest small host that can hold a SQLite file, running only during rating rounds. Results are exported to local files when a round closes.
 - **Other languages.** A second pair needs config, a rater, a FLORES set and its own license and metric checks, but no new app code. It waits until Cebuano has worked end to end.
+- **Keeping speakers** (`docs/decisions/0026`, accepted, not built yet).
+  - Work stays ready ahead of a speaker: the next pick round is made when fewer than 10 rows are left, inside a daily pick budget for each language.
+  - Speakers see their own progress, including which live versions trained on their work.
+  - A speaker can add an email and sign in with a link, so a lost link doesn't split their history.
+- **Admins for each language** (`docs/decisions/0026`).
+  - An admin console behind email sign-in replaces the proxy-auth page. The owner, Seth, manages admins, and a language admin manages only their languages.
+  - Admins can invite, pause and delete speakers, issue a new link for a lost one, and cancel rounds. Every action goes in an audit log and has a matching command.
+  - A full delete also removes the speaker's events from the training data. Budgets and language status stay in config, changed only by pull request.
+  - One view shows each language's speakers, votes and picks toward the next run, spend, and the live version.
 
 ### 11. Continuous improvement
 

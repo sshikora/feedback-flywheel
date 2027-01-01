@@ -63,6 +63,33 @@
       "title": "Consent",
       "type": "object"
     },
+    "CorrectionSignal": {
+      "additionalProperties": false,
+      "description": "A speaker's own translation. The answers they corrected are the other candidates.",
+      "properties": {
+        "kind": {
+          "const": "correction",
+          "default": "correction",
+          "title": "Kind",
+          "type": "string"
+        },
+        "chosen": {
+          "description": "The candidate id of the speaker's text.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 1,
+          "minItems": 1,
+          "title": "Chosen",
+          "type": "array"
+        }
+      },
+      "required": [
+        "chosen"
+      ],
+      "title": "CorrectionSignal",
+      "type": "object"
+    },
     "EventContext": {
       "additionalProperties": false,
       "properties": {
@@ -162,6 +189,7 @@
         "signal": {
           "discriminator": {
             "mapping": {
+              "correction": "#/$defs/CorrectionSignal",
               "preference": "#/$defs/PreferenceSignal",
               "reference": "#/$defs/ReferenceSignal",
               "teacher": "#/$defs/TeacherSignal"
@@ -171,6 +199,9 @@
           "oneOf": [
             {
               "$ref": "#/$defs/PreferenceSignal"
+            },
+            {
+              "$ref": "#/$defs/CorrectionSignal"
             },
             {
               "$ref": "#/$defs/ReferenceSignal"

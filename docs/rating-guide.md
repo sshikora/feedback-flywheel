@@ -27,3 +27,12 @@ Give each row two whole-number scores from 1 to 5. Score what is on the page, an
 Judge the two scores separately. A sentence can sound perfectly natural and still say the wrong thing.
 
 Some rows are checks to confirm the sheet is working, so you may see a translation that doesn't match its sentence. Score those the same way as any other row. Scoring goes faster if you don't overthink it, and your first reaction is usually right. If you leave a row blank, it's simply skipped, but please fill in both scores or neither.
+
+## Picking the better translation
+
+In the rater app, some rounds show two translations of each sentence, A and B, instead of one to score. You won't know which system wrote either. Pick the one that says what the English says, in natural Cebuano. If they are equally good, say so.
+
+If the one you picked has a mistake, or neither is right, write the translation as you would say it in the box. It doesn't need to be perfect, only right and natural. Leave the box empty when the one you picked is fine. These translations train the model, so write only the translation, and nothing private.
+
+Some rows are checks, where one translation is of a different sentence.
+

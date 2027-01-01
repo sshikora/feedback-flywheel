@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
 from flywheel.raters import pages
-from flywheel.raters.store import RaterStore
+from flywheel.raters.store import MAX_CORRECTION_CHARS, Choice, RaterStore
 
 # The token is in the path, so no page may send it on as a referrer.
 _HEADERS = {
@@ -72,6 +72,23 @@ def rater_app(store: RaterStore, language_name: Callable[[str], str]) -> FastAPI
         # A closed round or a stale page: show whatever is next.
         with suppress(KeyError):
             store.submit(rater, round_name, row, adequacy, fluency)
+        return RedirectResponse(f"/r/{token}", status_code=303)
+
+    @app.post("/r/{token}/pick/{round_name}/{row}")
+    def pick(
+        token: str,
+        round_name: str,
+        row: str,
+        choice: Annotated[Choice, Form()],
+        correction: Annotated[str, Form(max_length=MAX_CORRECTION_CHARS)] = "",
+    ) -> Response:
+        rater = store.rater(token)
+        if rater is None:
+            return html(pages.unknown(), 404)
+        if not rater.accepted_terms:
+            return RedirectResponse(f"/r/{token}", status_code=303)
+        with suppress(KeyError):
+            store.submit_pick(rater, round_name, row, choice, correction)
         return RedirectResponse(f"/r/{token}", status_code=303)
 
     return app

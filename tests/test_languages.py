@@ -317,8 +317,8 @@ def test_a_pass_covers_each_live_language_with_its_own_state(tmp_path, two_langu
     data = tmp_path / "data"
     write_jsonl(data / "events" / "ceb" / "opus-tatoeba.jsonl", [make_event("c1")])
     output = invoke("cycle", "--data-dir", data)
-    assert "ceb: 0 new votes cleared for training, 200 needed" in output
-    assert "tst: 0 new votes cleared for training, 200 needed" in output
+    assert "ceb: 0 new votes and picks cleared for training, 200 needed" in output
+    assert "tst: 0 new votes and picks cleared for training, 200 needed" in output
     assert output.count("train ") == 1  # curated once for both
     for code in ("ceb", "tst"):
         assert CycleState.load(layout.state_path(data, code)).stage == "idle"

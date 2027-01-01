@@ -26,6 +26,8 @@ class RaterApp(Protocol):
 
     def close_round(self, name: str) -> None: ...
 
+    def overview(self) -> dict[str, Any]: ...
+
 
 class _Remote:
     """The deployed app, called from this Modal workspace."""

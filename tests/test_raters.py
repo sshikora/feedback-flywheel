@@ -207,10 +207,14 @@ class FakeApp:
             "complete": found.complete,
             "finished": found.finished,
             "scores": [s.model_dump() for s in found.scores],
+            "picks": [p.model_dump() for p in found.picks],
         }
 
     def close_round(self, name):
         self.store.close_round(name)
+
+    def overview(self):
+        return {"raters": self.store.raters(), "rounds": []}
 
 
 def two_live_versions(data: Path) -> None:

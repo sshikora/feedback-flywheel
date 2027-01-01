@@ -3,18 +3,21 @@
 Raters reach theirs through a private link, /r/<token>. The operator's shows
 progress only, and is served behind Modal's proxy auth. Neither has routes for
 events, models or the registry.
+
+When a speaker opens their page with fewer than `PICKS_AHEAD` pick rows left, the
+app asks the cycle for the next round, after the page is sent (docs/decisions/0026).
 """
 
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Annotated
 
-from fastapi import FastAPI, Form, Request, Response
+from fastapi import BackgroundTasks, FastAPI, Form, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
 from flywheel.raters import pages
-from flywheel.raters.store import MAX_CORRECTION_CHARS, Choice, RaterStore
+from flywheel.raters.store import MAX_CORRECTION_CHARS, PICKS_AHEAD, Choice, RaterStore
 
 # The token is in the path, so no page may send it on as a referrer.
 _HEADERS = {
@@ -36,7 +39,12 @@ def _secure(app: FastAPI) -> None:
         return response
 
 
-def rater_app(store: RaterStore, language_name: Callable[[str], str]) -> FastAPI:
+def rater_app(
+    store: RaterStore,
+    language_name: Callable[[str], str],
+    ask_for_picks: Callable[[str], None] = lambda language: None,
+) -> FastAPI:
+    """The raters' app. `ask_for_picks` asks the cycle for a language's next pick round."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     _secure(app)
 
@@ -44,15 +52,22 @@ def rater_app(store: RaterStore, language_name: Callable[[str], str]) -> FastAPI
         return HTMLResponse(text, status_code=status)
 
     @app.get("/r/{token}")
-    def home(token: str) -> Response:
+    def home(token: str, background: BackgroundTasks) -> Response:
         rater = store.rater(token)
         if rater is None:
             return html(pages.unknown(), 404)
         language = language_name(rater.language)
         if not rater.accepted_terms:
             return html(pages.terms(token, rater.id, language))
+        if store.pick_rows_left(rater) < PICKS_AHEAD and store.ask_for_picks(rater.language):
+            background.add_task(ask_for_picks, rater.language)
         item = store.next_task(rater)
-        return html(pages.done() if item is None else pages.task(token, item, language))
+        if item is not None:
+            return html(pages.task(token, item, language))
+        wait = store.pick_wait(rater.language)
+        return html(
+            pages.preparing() if wait == "preparing" else pages.today() if wait else pages.done()
+        )
 
     @app.post("/r/{token}/terms")
     def accept(token: str) -> Response:

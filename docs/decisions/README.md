@@ -29,4 +29,4 @@ One short file per decision, so a reader can see the reasoning as well as the ou
 | [0023](0023-automated-cycle.md) | The automated cycle, and an audit after release | Accepted |
 | [0024](0024-the-cycle-on-modal.md) | The cycle runs on Modal, once a day | Accepted |
 | [0025](0025-many-languages.md) | Many languages, limited only by native speakers: languages as config, the rater app first, one endpoint for all | Accepted; steps 1 to 4 built and live, step 5's picks built |
-| [0026](0026-keeping-speakers.md) | Keeping speakers: work that never runs out, progress they can see, email sign-in, and admins for each language | Accepted; not built yet |
+| [0026](0026-keeping-speakers.md) | Keeping speakers: work that never runs out, progress they can see, email sign-in, and admins for each language | Accepted; step 1 built |

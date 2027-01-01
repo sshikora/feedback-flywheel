@@ -1,6 +1,6 @@
 # 0026: Keeping speakers: work that never runs out, progress they can see, and admins for each language
 
-**Status:** Accepted, 2027-01-01, with admins for each language and the defaults below for the open questions. Not built yet. Seth set the goal: once a native speaker agrees to help train the models, keep them. Don't block their work, let them carry on without help, and track their progress.
+**Status:** Accepted, 2027-01-01, with admins for each language and the defaults below for the open questions. Step 1 is built. Seth set the goal: once a native speaker agrees to help train the models, keep them. Don't block their work, let them carry on without help, and track their progress.
 
 **Context.** `0025` made the rater app the speakers' whole workflow. It works for one speaker that Seth talks to directly, but three gaps would lose speakers once there are several languages.
 
@@ -114,3 +114,21 @@ Step 1 needs no email, and it does the most to keep speakers, so it goes first. 
 - **How long a session lasts.** 30 days. A sign-in link lasts 15 minutes.
 - **How often reminders go out.** At most once a week, only when work is waiting and the speaker hasn't visited in 3 days.
 - **What a language admin can change.** Speakers and rounds in their languages. Not budgets, caps, language status or other admins.
+
+**Step 1, as built.**
+- **The app asks.** When a speaker who accepted the terms opens their page with fewer than 10 pick rows left in their language's open rounds, the rater app starts the cycle's `work` function with the task `picks` for that language, after the page is sent.
+  - It asks at most every 30 minutes per language.
+  - It doesn't ask again on a UTC day when the cycle said the day's budget is used up or rounds are stopped. The daily pass takes those up.
+  - The test deployment never asks.
+- **The lock is the cycle's one writer.** `work` already runs one call at a time (`0024`), so a pick task waits for the daily pass or an audit instead of skipping. It runs `flywheel picks <code> --yes`: the same pick step the daily pass runs, for one language.
+- **Rounds ahead.** The pick step collects every finished round, then makes a new one when the speaker with the fewest rows left has fewer than 10, with at most two rounds open.
+  - A speaker must have accepted the current terms. Before, an invited speaker was enough, so a round could be made and paid for before anyone could answer it.
+  - Pick state from before, with one round open, carries on.
+- **The daily pick budget.** `[picks] daily_usd = 2.0` in `configs/cycle.toml`, counted from the ledger's `picks` entries for the language since midnight UTC. The month's budget and the language's cap are checked first, so a language out of money for the month says so instead of "tomorrow".
+- **A shorter limit for small batches.** A Modal call of 100 prompts or fewer runs on `generate_small`, which stops at 600 seconds. A pick round's worst case is now $0.18 for the live version plus $0.25 for the rival: $0.43, down from $0.79. Evaluations of FLORES-sized sets keep the 1,800-second limit.
+- **The cycle answers.** After each pick step that may spend, the cycle tells the rater app what it found: `ready` (made, or not needed), `today` (the day's budget is used up) or `stopped` (no key, the month's budget, the pool used up, nothing live, or no speaker who accepted the terms). A pass without spending leaves the app as it was.
+- **What a speaker with nothing to do sees:**
+  - "The next set is being prepared", for up to 30 minutes after an ask the cycle hasn't answered. The page reloads every minute.
+  - "Today's set is done, thank you", when the day's budget is used up.
+  - "All done" otherwise, and always in a language that has never had a pick round, so nobody is promised a set that may not come.
+- **Tested.** Tests cover a round made at 9 rows left and not at 10, two open rounds, the state from before, the daily budget, the month checked first, terms required before spending, the app asking once and not again that day, each waiting page, the shorter limit, and `flywheel picks` end to end. Every paid call and the rater app are faked.

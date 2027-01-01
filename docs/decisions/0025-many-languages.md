@@ -200,7 +200,7 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
   - "Neither" with nothing written is counted and dropped.
   - Corrections are scrubbed like any other event. The terms clear picks for training, and the app accepts no pick before the terms, so no `training_from` applies to them.
 - **The trigger counts them.** A language's run starts on its app votes plus its speakers' picks and corrections, toward the same `min_new_votes`. A language can improve with no app traffic.
-- **One round open at a time.** While a language is live and has an active speaker, the daily job keeps one round open, 40 sentences plus 4 checks. It makes the next round only once the last is finished, so spending follows the speakers' work.
+- **One round open at a time.** While a language is live and has an active speaker, the daily job keeps one round open, 40 sentences plus 4 checks. It makes the next round only once the last is finished, so spending follows the speakers' work. `0026` changed this: rounds are now made before the speaker runs out, inside a daily budget, and a round costs at most $0.43.
   - A round costs the live version's Modal call, at most $0.54 and usually far less, plus the rival's few cents on OpenRouter.
   - Each round needs room in both the shared budget and the language's cap, and is recorded in the ledger as `picks`.
   - A round needs `OPENROUTER_API_KEY` in the `flywheel-cycle` secret, and waits for it with that message before anything is spent.

@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +137,9 @@ def test_a_speaker_picks_and_corrects_through_the_page(store):
     assert bad.status_code == 422
     web.post(f"/r/{token}/pick/picks-ceb-1/p0", data={"choice": "b", "correction": "B, fixed."})
     web.post(f"/r/{token}/pick/picks-ceb-1/pc", data={"choice": "a"})
+    waiting = web.get(f"/r/{token}").text  # the app asked for the next round
+    assert "The next set is being prepared" in waiting and "http-equiv='refresh'" in waiting
+    store.set_pick_state("ceb", "ready")  # the cycle answered with nothing new
     done = web.get(f"/r/{token}").text
     assert "All done" in done and "nothing left to do" in done
     assert [(p.row, p.choice, p.correction) for p in store.collect("picks-ceb-1").picks] == [
@@ -244,7 +248,66 @@ def test_picks_and_corrections_become_events_that_train_sft_and_dpo():
     assert not any(pair.source == "Sentence 1." for pair in dpo)  # both chosen: no pair
 
 
-# --- the cycle keeps a round open ---
+# --- keeping rounds ahead of the speaker (0026) ---
+
+
+def test_the_app_asks_for_the_next_round_when_a_speaker_runs_low(store):
+    from datetime import timedelta
+
+    from flywheel.raters.store import ASK_EVERY
+
+    asked: list[str] = []
+    web = TestClient(rater_app(store, lambda code: "Cebuano", asked.append))
+    items = [
+        Item(row=f"p{n}", source=f"S {n}.", translation=f"A {n}.", alternative=f"B {n}.")
+        for n in range(12)
+    ]
+    store.publish("picks-ceb-1", "ceb", PICK, items)
+    token, rater = ready(store)
+    web.get(f"/r/{token}")
+    assert asked == []  # 12 rows left
+    for n in range(3):
+        web.post(f"/r/{token}/pick/picks-ceb-1/p{n}", data={"choice": "a"})
+    assert store.pick_rows_left(rater) == 9 and asked == ["ceb"]
+    web.get(f"/r/{token}")
+    assert asked == ["ceb"]  # once, not on every page
+
+    store.set_pick_state("ceb", "today")
+    soon = datetime.now(UTC) + ASK_EVERY + timedelta(minutes=1)
+    if soon.date() == datetime.now(UTC).date():
+        assert not store.ask_for_picks("ceb", soon)  # the day's budget is used up
+    assert store.ask_for_picks("ceb", soon + timedelta(days=1))  # tomorrow
+
+
+def test_a_waiting_speaker_is_told_why(store):
+    web = TestClient(rater_app(store, lambda code: "Cebuano"))
+    token, _rater = ready(store)
+    assert "All done" in web.get(f"/r/{token}").text  # no pick round yet: no promise
+    store.publish("picks-ceb-1", "ceb", PICK, pick_items(0))
+    web.post(f"/r/{token}/pick/picks-ceb-1/pc", data={"choice": "b"})
+    assert "being prepared" in web.get(f"/r/{token}").text
+    store.set_pick_state("ceb", "today")
+    today = web.get(f"/r/{token}").text
+    assert "Today's set is done" in today and "refresh" not in today
+    store.set_pick_state("ceb", "stopped")
+    assert "All done" in web.get(f"/r/{token}").text
+
+
+def test_the_cycle_may_only_say_a_known_state(store):
+    with pytest.raises(ValueError, match="unknown pick state"):
+        store.set_pick_state("ceb", "soon")
+
+
+def test_a_small_batch_has_a_shorter_gpu_limit():
+    from flywheel.evals import hosted, modal_host
+
+    assert modal_host.timeout_for(44) == modal_host.SMALL_TIMEOUT_SECONDS
+    assert modal_host.timeout_for(1012) == modal_host.TIMEOUT_SECONDS
+    assert round(hosted.worst_case_usd(40), 2) == 0.18
+    assert round(hosted.worst_case_usd(), 2) == 0.54
+
+
+# --- the cycle keeps rounds ready ahead ---
 
 
 @pytest.fixture
@@ -269,7 +332,7 @@ def world(tmp_path, store, monkeypatch, no_real_deploys):
             data_dir / "runs" / name / "translations.jsonl",
             [
                 TranslationRecord(segment_id=s.id, model_id=model, output=f"{model[:5]} {s.id}",
-                                  cost_usd=0.05)
+                                  cost_usd=0.005)
                 for s in segments
                 for model in (LIVE, RIVAL)
             ],
@@ -284,26 +347,50 @@ def world(tmp_path, store, monkeypatch, no_real_deploys):
     return data, app, cebuano, translated
 
 
-def test_the_cycle_opens_a_round_collects_it_and_opens_the_next(world, store):
+def answer(store: RaterStore, rater: Any, rows: int) -> None:
+    for _ in range(rows):
+        task = store.next_task(rater)
+        assert task is not None
+        store.submit_pick(rater, task.round, task.row, "b", "")
+
+
+def test_the_cycle_keeps_a_round_ready_ahead_of_the_speaker(world, store):
     data, app, cebuano, translated = world
-    assert cli._picks_step(cebuano, data, True) == ["no active speaker, so no pick round"]
+    no_speaker = ["no speaker has accepted the terms, so no pick round"]
+    assert cli._picks_step(cebuano, data, True) == no_speaker
+    store.invite("ceb")  # invited, but hasn't accepted the terms: nothing is spent yet
+    assert cli._picks_step(cebuano, data, True) == no_speaker
+    assert translated == [] and app.states == [("ceb", "stopped"), ("ceb", "stopped")]
 
     _, rater = ready(store)
     assert cli._picks_step(cebuano, data, False) == [
         "picks-ceb-1 would start here with spending allowed"
     ]
+    assert len(app.states) == 2  # a pass without spending leaves the app as it was
     (said,) = cli._picks_step(cebuano, data, True)
-    assert said.startswith("picks-ceb-1 is open: 44 rows") and "$4.00" in said
+    assert said.startswith("picks-ceb-1 is open: 44 rows") and "$0.40" in said
+    assert app.states[-1] == ("ceb", "ready")
     ((name, language, rows),) = app.published
     assert (name, language) == ("picks-ceb-1", "ceb")
     assert "flywheel" not in json.dumps(rows)
-    assert cli._picks_step(cebuano, data, True) == ["picks-ceb-1 is open, waiting for a speaker"]
+    waiting = ["picks-ceb-1 open, 44 rows left; waiting for a speaker"]
+    assert cli._picks_step(cebuano, data, True) == waiting
 
-    while (task := store.next_task(rater)) is not None:
-        store.submit_pick(rater, task.round, task.row, "b", "")
-    finished, opened = cli._picks_step(cebuano, data, True)
-    assert finished.startswith("picks-ceb-1 is finished") and "40 may train" in finished
+    answer(store, rater, 34)  # 10 left: still enough
+    assert cli._picks_step(cebuano, data, True) == [
+        "picks-ceb-1 open, 10 rows left; waiting for a speaker"
+    ]
+    answer(store, rater, 1)  # 9 left: the next round is made before the first is done
+    (opened,) = cli._picks_step(cebuano, data, True)
     assert opened.startswith("picks-ceb-2 is open")
+    assert cli._picks_step(cebuano, data, True) == [
+        "picks-ceb-1, picks-ceb-2 open, 53 rows left; waiting for a speaker"
+    ]
+
+    answer(store, rater, 9)  # the first round is finished
+    finished, ahead = cli._picks_step(cebuano, data, True)
+    assert finished.startswith("picks-ceb-1 is finished") and "40 may train" in finished
+    assert ahead == "picks-ceb-2 open, 44 rows left; waiting for a speaker"
     events = read_jsonl(data / "events" / "ceb" / "picks-ceb-1.jsonl", FeedbackEvent)
     assert len(events) == 40 and all(e.source == picks.SOURCE for e in events)
     assert {p.name: p.closed for p in store.progress()} == {
@@ -316,10 +403,35 @@ def test_the_cycle_opens_a_round_collects_it_and_opens_the_next(world, store):
     assert translated == ["picks-ceb-1", "picks-ceb-2"]
 
 
+def test_state_from_one_round_at_a_time_carries_on(world, store):
+    data, _app, cebuano, _translated = world
+    _, _rater = ready(store)
+    cli._picks_step(cebuano, data, True)
+    path = data / "cycle" / "ceb" / "picks.json"
+    state = json.loads(path.read_text())
+    path.write_text(json.dumps({**state, "open": "picks-ceb-1"}))  # as before 0026
+    assert cli._picks_step(cebuano, data, True) == [
+        "picks-ceb-1 open, 44 rows left; waiting for a speaker"
+    ]
+
+
+def test_a_pick_round_waits_for_tomorrow_when_the_days_budget_is_spent(world, store):
+    from flywheel.cycle import ledger
+
+    data, app, cebuano, translated = world
+    ready(store)
+    ledger.record(data / "cycle" / "ledger.jsonl", "picks-ceb-0", "ceb", "picks", 1.9)
+    (said,) = cli._picks_step(cebuano, data, True)
+    assert said == (
+        "picks-ceb-1 could cost $0.43 and $0.10 of today's pick budget is left; tomorrow"
+    )
+    assert translated == [] and app.states == [("ceb", "today")]
+
+
 def test_a_pick_round_waits_for_money(world, store, monkeypatch):
     data, _, cebuano, translated = world
     ready(store)
-    monkeypatch.setattr(cli.hosted, "worst_case_usd", lambda: 30.0)
+    monkeypatch.setattr(cli.hosted, "worst_case_usd", lambda sentences=None: 30.0)
     (said,) = cli._picks_step(cebuano, data, True)
     assert "is left; next month" in said and translated == []
 
@@ -329,7 +441,7 @@ def test_a_rival_whose_answers_may_not_train_is_refused():
 
     with pytest.raises(ValueError, match="may not train"):
         Picks.model_validate(
-            {"sentences": 40, "checks": 4, "pool": 2000, "max_cost_usd": 0.25,
+            {"sentences": 40, "checks": 4, "pool": 2000, "max_cost_usd": 0.25, "daily_usd": 2.0,
              "rival": {"id": "google/gemini-3.8-flash"}}
         )  # fmt: skip
 
@@ -341,3 +453,16 @@ def test_a_pick_round_needs_the_rivals_key_before_anything_is_spent(world, store
     (said,) = cli._picks_step(cebuano, data, True)
     assert said == "picks-ceb-1 needs OPENROUTER_API_KEY for the rival, google/gemma-4-31b-it"
     assert translated == [] and not (data / "eval" / "picks-ceb-1.jsonl").exists()
+
+
+def test_the_picks_command_runs_the_pick_step_for_one_language(world, store):
+    from typer.testing import CliRunner
+
+    data, _, _, translated = world
+    ready(store)
+    runner = CliRunner()
+    made = runner.invoke(cli.app, ["picks", "ceb", "--yes", "--data-dir", str(data)])
+    assert made.exit_code == 0, made.output
+    assert "ceb: picks-ceb-1 is open: 44 rows" in made.output and translated == ["picks-ceb-1"]
+    again = runner.invoke(cli.app, ["picks", "ceb", "--yes", "--data-dir", str(data)])
+    assert "picks-ceb-1 open, 44 rows left" in again.output and translated == ["picks-ceb-1"]

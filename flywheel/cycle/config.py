@@ -84,6 +84,9 @@ class Picks(Strict):
     rival: AppModel = Field(description="The app model the live version is paired with.")
     pool: int = Field(ge=100, description="Sentences drawn from each shared source for picks.")
     max_cost_usd: float = Field(gt=0, description="For the rival's translations of a round.")
+    daily_usd: float = Field(
+        gt=0, description="What one language's pick rounds may spend in a day, UTC (0026)."
+    )
 
     @model_validator(mode="after")
     def _rival_may_train(self) -> "Picks":

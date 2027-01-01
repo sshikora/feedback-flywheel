@@ -21,11 +21,13 @@ class StillRunning(Exception):
     """This machine lost contact with Modal. The call carries on there."""
 
 
-def worst_case_usd() -> float:
-    """What one model can cost at most, since the GPU call stops at its timeout."""
+def worst_case_usd(sentences: int | None = None) -> float:
+    """What one model can cost at most for this many sentences, since the GPU call
+    stops at its timeout. With no count, the limit for a large set."""
     from flywheel.evals import modal_host
 
-    return modal_host.TIMEOUT_SECONDS * modal_host.USD_PER_SECOND
+    limit = modal_host.TIMEOUT_SECONDS if sentences is None else modal_host.timeout_for(sentences)
+    return limit * modal_host.USD_PER_SECOND
 
 
 def start_on_modal(spec: ModelSpec, segments: Sequence[EvalSegment], url: str | None) -> str:

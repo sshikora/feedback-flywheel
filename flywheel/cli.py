@@ -29,6 +29,7 @@ from flywheel.evals.config import EvalConfig, ModelSpec
 from flywheel.ingest import comparisons, flores, jsonl, opus, sources, teacher
 from flywheel.promote import gate
 from flywheel.raters import client as rater_client
+from flywheel.raters import picks
 from flywheel.registry.card import render_card as render_model_card
 from flywheel.registry.store import NeedsMigration, Registry
 from flywheel.schema import (
@@ -239,6 +240,17 @@ def ingest_source(
         raise typer.BadParameter(
             f"unknown source {name!r}, expected one of {list(sources.SOURCES)}"
         )
+    result = _draw_source(name, size, seed, cache_dir)
+    for reason, count in sorted(result.skipped.items()):
+        typer.echo(f"skipped {count} ({reason})")
+    spec = sources.SOURCES[name]
+    typer.echo(f"{spec.license}. {spec.attribution}")
+    write_jsonl(data_dir / "sources" / f"{name}.jsonl", result.texts)
+    typer.echo(f"stored {len(result.texts)} of {result.available} sentences")
+
+
+def _draw_source(name: str, size: int, seed: str, cache_dir: Path) -> sources.SourceImport:
+    """Draw English sentences from a shared source, none of them close to FLORES."""
     archive = flores.fetch_archive(cache_dir)
     used = {language.source or "" for language in languages.load().targets()}
     if len(used) != 1:
@@ -250,7 +262,7 @@ def ingest_source(
         for text in flores.load_texts(archive, source_language, split)
     ]
     titles = [t for url in flores.source_urls(archive) if (t := sources.wikinews_title(url))]
-    result = sources.load(
+    return sources.load(
         name,
         sources.fetch_archive(name, cache_dir),
         size,
@@ -258,12 +270,6 @@ def ingest_source(
         LeakageIndex(texts, CurationConfig().near_dup_threshold),
         exclude_documents=titles,
     )
-    for reason, count in sorted(result.skipped.items()):
-        typer.echo(f"skipped {count} ({reason})")
-    spec = sources.SOURCES[name]
-    typer.echo(f"{spec.license}. {spec.attribution}")
-    write_jsonl(data_dir / "sources" / f"{name}.jsonl", result.texts)
-    typer.echo(f"stored {len(result.texts)} of {result.available} sentences")
 
 
 @ingest_app.command("teacher")
@@ -1596,8 +1602,10 @@ def _cycle_steps(plan: LanguagePlan, refresh: Callable[[], None], data_dir: Path
         return _build_snapshot("sft", data_dir, dataset).digest
 
     def votes_in(digest: str) -> int:
+        """The app's votes and the speakers' picks and corrections in a snapshot."""
         meta = _snapshot_manifest(data_dir, digest) or {}
-        return int(meta.get("counts", {}).get("sources", {}).get(COMPARISONS_SOURCE, 0))
+        counted = meta.get("counts", {}).get("sources", {})
+        return sum(int(counted.get(name, 0)) for name in (COMPARISONS_SOURCE, picks.SOURCE))
 
     def live() -> str | None:
         registry = _registry(data_dir)
@@ -1797,6 +1805,157 @@ def _collect_round(app: "rater_client.RaterApp", round_name: str, data_dir: Path
         checks = "no hidden checks" if rate is None else f"hidden checks passed: {rate:.0%}"
         typer.echo(f"stored {len(ratings)} ratings from {rater_id} for {round_name}, {checks}")
     return True
+
+
+PICK_POOL = "picks"  # data/sources/picks.jsonl
+
+
+def _pick_pool(data_dir: Path, size: int, cache_dir: Path = Path(".cache")) -> list[SourceText]:
+    """Public English sentences for pick rounds, made once and kept on the volume.
+
+    Each shared source is drawn again with the teacher's seed and a larger size, and
+    the teacher's sample is left out, so the live version never trained on these.
+    The two sources alternate, so each round has some of each.
+    """
+    path = data_dir / "sources" / f"{PICK_POOL}.jsonl"
+    if path.exists():
+        return read_jsonl(path, SourceText)
+    drawn: list[list[SourceText]] = []
+    for name in TEACHER_SOURCES:
+        stored = read_jsonl(data_dir / "sources" / f"{name}.jsonl", SourceText)
+        taken = {normalize_text(text.text) for text in stored}
+        more = _draw_source(name, len(stored) + size, "flywheel-v1", cache_dir).texts
+        drawn.append([text for text in more if normalize_text(text.text) not in taken][:size])
+    pool = [text for group in zip(*drawn, strict=False) for text in group]
+    write_jsonl(path, pool)
+    return pool
+
+
+def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
+    """Keep one pick round open for a live language with a speaker (0025, step 5).
+
+    A finished round's picks and corrections become events that may train, and the
+    next round is made: the live version and the rival translate new sentences from
+    the pick pool. One round is open at a time, so spending follows the speakers' work.
+    """
+    from flywheel.cycle import configs as cycle_configs
+    from flywheel.cycle import ledger
+    from flywheel.raters.store import PICK
+
+    app = _rater_app()
+    if app is None:
+        return []
+    code = each.code
+    rules = each.config.picks
+    state_path = layout.state_path(data_dir, code).with_name("picks.json")
+    state: dict[str, Any] = (
+        json.loads(state_path.read_text(encoding="utf-8"))
+        if state_path.exists()
+        else {"made": 0, "open": None, "translating": None, "used": []}
+    )
+    said: list[str] = []
+
+    if state["open"]:
+        name = state["open"]
+        collected = app.collect(name)
+        if not collected["complete"]:
+            return [f"{name} is open, waiting for a speaker"]
+        directory = data_dir / "ratings" / name
+        key = json.loads((directory / "key.json").read_text(encoding="utf-8"))
+        converted = picks.to_events(collected["picks"], key, name, each.language.source or "", code)
+        write_json(directory / "picks.json", collected["picks"])
+        _store_events(converted.events, name, data_dir, code)
+        app.close_round(name)
+        state["open"] = None
+        write_json(state_path, state)
+        counts = ", ".join(f"{count} {kind}" for kind, count in sorted(converted.counts.items()))
+        said.append(f"{name} is finished ({counts}); {len(converted.events)} may train")
+
+    registry = _registry(data_dir)
+    try:
+        live = registry.live(code)
+    finally:
+        registry.close()
+    if live is None:
+        return said
+    speakers = [r for r in app.overview()["raters"] if r[1] == code and r[3]]
+    if not speakers:
+        return [*said, "no active speaker, so no pick round"]
+
+    name = picks.round_name(code, state["made"] + 1)
+    eval_set = data_dir / "eval" / f"{name}.jsonl"
+    config_path = data_dir / "cycle" / "configs" / f"picks.{name}.toml"
+    live_id = cycle_configs.model_id(live.id)
+    if state["translating"] != name:
+        if not spend:
+            return [*said, f"{name} would start here with spending allowed"]
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            return [*said, f"{name} needs OPENROUTER_API_KEY for the rival, {rules.rival.id}"]
+        ledger_path = layout.ledger_path(data_dir)
+        left = min(
+            each.config.budget.monthly_usd - ledger.spent_in_month(ledger_path),
+            each.monthly_usd - ledger.spent_in_month(ledger_path, language=code),
+        )
+        need = hosted.worst_case_usd() + rules.max_cost_usd
+        if need > left:
+            return [*said, f"{name} could cost ${need:.2f} and ${left:.2f} is left; next month"]
+        used = set(state["used"])
+        sentences = [text for text in _pick_pool(data_dir, rules.pool) if text.id not in used][
+            : rules.sentences
+        ]
+        if len(sentences) < rules.sentences:
+            return [*said, "the pick pool is used up; raise [picks] pool to draw more"]
+        write_jsonl(
+            eval_set,
+            [
+                EvalSegment(
+                    id=text.id,
+                    corpus=text.corpus,
+                    split=PICK_POOL,
+                    src_lang=each.language.source or "",
+                    tgt_lang=code,
+                    source=text.text,
+                    reference="",
+                )
+                for text in sentences
+            ],
+        )
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            cycle_configs.picks_toml(name, live.id, rules.rival, rules.max_cost_usd),
+            encoding="utf-8",
+        )
+        state["translating"] = name
+        state["used"] = [*state["used"], *(text.id for text in sentences)]
+        write_json(state_path, state)
+    if not spend:
+        return [*said, f"{name} is ready to translate; run with spending allowed"]
+    try:
+        eval_translate(config_path, None, True, data_dir)
+    except typer.Exit:
+        return [*said, f"{name}'s translations didn't finish; the next pass carries on"]
+    records = translating.read_translations(data_dir / "runs" / name / "translations.jsonl")
+    cost = sum(record.cost_usd for record in records.values())
+    ledger.record(layout.ledger_path(data_dir), name, code, "picks", cost)
+    outputs = {key: record.output for key, record in records.items() if record.output}
+    sentences = [
+        SourceText(id=s.id, corpus=s.corpus, document=None, text=s.source)
+        for s in read_jsonl(eval_set, EvalSegment)
+    ]
+    good = rating.reference_pairs(
+        read_jsonl(data_dir / "eval" / f"{each.language.eval_set('dev')}.jsonl", EvalSegment)
+    )
+    made = picks.build(name, sentences, outputs, live_id, rules.rival.id, good, rules.checks)
+    write_json(data_dir / "ratings" / name / "key.json", made.key)
+    app.publish(name, code, PICK, made.items, 1)
+    state.update(made=state["made"] + 1, open=name, translating=None)
+    write_json(state_path, state)
+    left_out = sum(made.dropped.values())
+    return [
+        *said,
+        f"{name} is open: {len(made.items)} rows, {left_out} sentences left out "
+        f"(the same, or a translation missing), ${cost:.2f}",
+    ]
 
 
 def _judge_trusted(data_dir: Path, code: str) -> bool | None:
@@ -2086,7 +2245,7 @@ def cycle(
     """
     from flywheel.cycle import onboarding
     from flywheel.cycle.config import plan
-    from flywheel.cycle.run import Settings, advance
+    from flywheel.cycle.run import CycleState, Settings, advance
 
     settings = CycleConfig.from_toml(config)
     _require_migrated(data_dir)
@@ -2135,6 +2294,13 @@ def cycle(
         for message in run_settings.messages:
             typer.echo(f"{each.code}: {message}")
         typer.echo(f"{each.code}: stage {state.stage}" + (f" ({state.run})" if state.run else ""))
+        picked = _picks_step(each, data_dir, yes)
+        if picked:
+            log = CycleState.load(layout.state_path(data_dir, each.code))
+            for message in picked:
+                log.note(message)
+                typer.echo(f"{each.code}: {message}")
+            log.save(layout.state_path(data_dir, each.code))
     for lang in joining:
         joined = onboarding.Settings(
             rules=settings.onboarding,

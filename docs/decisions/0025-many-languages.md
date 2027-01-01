@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 4 are built and live. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 4 are built and live, and step 5's picks and corrections are built. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -187,6 +187,30 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
 - **Votes train from after a language goes live, with no hand step.** A language whose file sets no `training_from` may train on votes from an hour after its first version went live, from the registry's history, and never before the privacy page's deploy. The hour covers the app's 10-minute refresh of the list. The daily scan also reads votes for onboarding languages, since one whose first version is live gets them.
 - **A bug found on the way.** The cycle's run names carry the base model's version, like `qwen3.5-9b-sft-cycle-1`, and eval config names didn't allow the dot. Cebuano's next cycle run would have failed when its evaluation started. Eval names now follow the same rule as run names.
 - **Tested.** A test now takes a test language from `language add` to live with no hand step: round 1, its first version trained on fake Together, evaluated, gated, round 2 scored by a speaker in a real rater store, and served by the shared endpoint. Then the next pass waits for votes. Other tests cover the serving shapes, the published list, the rule for the check before release, a rollback in a second language redeploying both languages, and the run names. A guard in the tests now fails any test that would deploy to Modal or call Together.
+
+**Step 5, as built: picks and corrections.** DPO runs are the second part of step 5 and aren't built yet.
+- **A pick round.** Each row shows an English sentence and two translations, A and B, blind: the live version's and a rival's. The speaker picks A, B, both equally good or neither. They can also write the translation as they would say it, when the one they picked has a mistake or neither is right. The page has no script, so the box is always there and is optional.
+- **The sentences are new.** The pick pool draws each shared source (Wikinews, Tatoeba) again with the teacher's seed and leaves out the teacher's sample. The live version never trained on these sentences, and none is close to FLORES. The pool is made once on the data volume, 2,000 sentences from each source, and no sentence is used twice.
+- **The rival is Gemma 4 31B,** an app model whose answers may train (`0017`). Gemini can't be the rival, because its answers may never train, and the config refuses it. DeepSeek can't either, because the account's OpenRouter privacy setting refuses it.
+- **Hidden checks.** Each round has 4 rows where one side is a FLORES dev reference and the other is another sentence's reference. Picking the reference passes. The operator's page shows each rater's pass rate, as for scored rounds. Check rows never become events.
+- **What trains.** Once a speaker finishes a round, the next pass turns each pick into an event with source `raters-picks`:
+  - A pick of A or B is a preference for it. DPO pairs it against the other side.
+  - "Both" is a preference for both. It gives SFT text but no DPO pair.
+  - A translation the speaker wrote is a new signal, `correction`. It is chosen over both answers, so it gives SFT text and two DPO pairs. If the speaker typed one of the answers again, that counts as a pick of it.
+  - "Neither" with nothing written is counted and dropped.
+  - Corrections are scrubbed like any other event. The terms clear picks for training, and the app accepts no pick before the terms, so no `training_from` applies to them.
+- **The trigger counts them.** A language's run starts on its app votes plus its speakers' picks and corrections, toward the same `min_new_votes`. A language can improve with no app traffic.
+- **One round open at a time.** While a language is live and has an active speaker, the daily job keeps one round open, 40 sentences plus 4 checks. It makes the next round only once the last is finished, so spending follows the speakers' work.
+  - A round costs the live version's Modal call, at most $0.54 and usually far less, plus the rival's few cents on OpenRouter.
+  - Each round needs room in both the shared budget and the language's cap, and is recorded in the ledger as `picks`.
+  - A round needs `OPENROUTER_API_KEY` in the `flywheel-cycle` secret, and waits for it with that message before anything is spent.
+- **New terms, version 2.** Picks, and the translations a speaker writes, train new versions of the model, and a speaker's own words may come back when the model translates. Scores still stay out of training. Every rater accepts the new terms on their next visit, before any more work.
+- **Tested.** Tests cover:
+  - the store: pick rounds, checks, the migration of the live database, and forgetting a rater
+  - the pick page and its escaping
+  - building a round: blind sides, ties left out, the same result every time
+  - every kind of pick becoming SFT text and DPO pairs
+  - the cycle opening a round, collecting it, opening the next with new sentences, and waiting for money or the key
 
 **Consequences.**
 - Steps 1 to 4 are mostly plumbing with tests, and change nothing users see for Cebuano until the endpoint moves to adapters.

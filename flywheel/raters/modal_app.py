@@ -88,6 +88,7 @@ class Raters:
             "complete": found.complete,
             "finished": found.finished,
             "scores": [score.model_dump() for score in found.scores],
+            "picks": [pick.model_dump() for pick in found.picks],
         }
 
     @modal.method()

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from flywheel.cycle.config import LanguagePlan, Onboarding
+from flywheel.cycle.config import AppModel, LanguagePlan, Onboarding
 from flywheel.languages import Language
 
 BASE_ID = "modal/qwen3.5-9b"
@@ -98,6 +98,33 @@ def run_toml(
         f"min_judge_win_rate = {gate.min_judge_win_rate}",
         f"guard_set = {_string(gate.guard_set)}",
         f"human_check = {human}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def picks_toml(name: str, live: str, rival: AppModel, max_cost_usd: float) -> str:
+    """The translations behind a pick round: the live version and the rival, no judge."""
+    lines = [
+        "# Written by flywheel cycle: the two translations of each sentence in a pick round.",
+        f"name = {_string(name)}",
+        f"eval_set = {_string(name)}",
+        f"max_cost_usd = {max_cost_usd}",
+        "",
+        "[[models]]",
+        f"id = {_string(model_id(live))}",
+        'role = "base"',
+        'host = "modal"',
+        f"weights = {_string(f'run:{live}')}",
+        "",
+        "[[models]]",
+        f"id = {_string(rival.id)}",
+        'role = "compare"',
+        *(
+            [f"reasoning_effort = {_string(rival.reasoning_effort)}"]
+            if rival.reasoning_effort
+            else []
+        ),
         "",
     ]
     return "\n".join(lines)

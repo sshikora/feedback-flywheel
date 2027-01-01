@@ -469,6 +469,10 @@ def test_a_new_language_goes_from_its_file_to_live_with_no_hand_steps(
     store = RaterStore(tmp_path / "raters.sqlite")
     app = FakeApp(store)
     monkeypatch.setattr(cli, "_rater_app", lambda: app)
+    picked: list[str] = []  # pick rounds have their own tests, in test_picks
+    monkeypatch.setattr(
+        cli, "_picks_step", lambda each, data_dir, spend: picked.append(each.code) or []
+    )
 
     assert add("--yes").exit_code == 0
 
@@ -531,9 +535,12 @@ def test_a_new_language_goes_from_its_file_to_live_with_no_hand_steps(
     spent = ledger.spent_in_month(layout.ledger_path(data), language="tst")
     assert spent == pytest.approx(4.0 + 3.0 + CycleConfig.from_toml(CYCLE).budget.eval_usd)
 
-    # From here the cycle carries it like any live language: it waits for votes.
+    # From here the cycle carries it like any live language: it waits for votes, and
+    # keeps a pick round open for its speaker.
+    picked.clear()
     out = cycle("--yes")
-    assert "tst: 0 new votes cleared for training, 200 needed" in out
+    assert "tst: 0 new votes and picks cleared for training, 200 needed" in out
+    assert picked == ["tst"]
     status = runner.invoke(
         cli.app, ["status", "--data-dir", str(data), "--config", str(CYCLE)]
     ).output

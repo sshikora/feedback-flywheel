@@ -54,7 +54,7 @@ class Steps:
     refresh_data: Callable[[], str]
     """Load the newest votes, curate and build the snapshot. Returns its hash."""
     new_votes: Callable[[str], int]
-    """Votes cleared for training in this snapshot that the live model never saw."""
+    """Votes and picks cleared for training in this snapshot that the live model never saw."""
     live: Callable[[], str | None]
     """The live version's id, or None before any version has passed the gate."""
     next_name: Callable[[], str]
@@ -165,7 +165,10 @@ def _start_run(
     dataset = steps.refresh_data()
     new = steps.new_votes(dataset)
     if new < settings.min_new_votes:
-        say(f"{new} new votes cleared for training, {settings.min_new_votes} needed; nothing to do")
+        say(
+            f"{new} new votes and picks cleared for training, {settings.min_new_votes} needed; "
+            "nothing to do"
+        )
         return False
     spent = steps.spent_this_month()
     left = settings.monthly_usd - spent
@@ -182,7 +185,7 @@ def _start_run(
             )
             return False
     if not settings.spend:
-        say(f"{new} new votes; a run would start here with spending allowed")
+        say(f"{new} new votes and picks; a run would start here with spending allowed")
         return False
     name = steps.next_name()
     against = steps.live()

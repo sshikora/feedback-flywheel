@@ -1,9 +1,11 @@
 """The feedback event: one record type for all sources.
 
-`signal` is a union on `kind`. A preference is a vote. A reference is a human
+`signal` is a union on `kind`. A preference is a vote, or a speaker's pick in
+the rater app. A correction is a speaker's own translation, written where no
+answer on the page was right; its candidate is that text. A reference is a human
 translation from a public corpus, where nobody voted. A teacher answer is a
-model's translation of public text, made to train on. Correction and implicit
-signals join the union once a source actually produces them.
+model's translation of public text, made to train on. Implicit signals join the
+union once a source actually produces them.
 """
 
 from datetime import datetime
@@ -71,7 +73,19 @@ class TeacherSignal(Record):
     )
 
 
-Signal = Annotated[PreferenceSignal | ReferenceSignal | TeacherSignal, Field(discriminator="kind")]
+class CorrectionSignal(Record):
+    """A speaker's own translation. The answers they corrected are the other candidates."""
+
+    kind: Literal["correction"] = "correction"
+    chosen: list[str] = Field(
+        min_length=1, max_length=1, description="The candidate id of the speaker's text."
+    )
+
+
+Signal = Annotated[
+    PreferenceSignal | CorrectionSignal | ReferenceSignal | TeacherSignal,
+    Field(discriminator="kind"),
+]
 
 
 class EventContext(Record):

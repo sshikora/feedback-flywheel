@@ -1,4 +1,9 @@
-"""The rater app's data: raters, rounds, the rows to score, and the scores.
+"""The rater app's data: raters, rounds, their rows, and the raters' answers.
+
+A round is either scored or picked. In a scored round each row is one
+translation, scored for adequacy and fluency. In a pick round (purpose "pick")
+each row shows two translations of one sentence: the rater picks the better, and
+may correct it or write their own.
 
 The app never learns which model wrote a row. The pipeline publishes a round as
 row ids, sentences and translations, as on a blind sheet, and keeps the key. The
@@ -15,19 +20,25 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from flywheel.evals.rating import GOOD_CHECK_MIN, WRONG_CHECK_MAX
 
 # Raise this when the terms change, so every rater accepts the new ones.
-TERMS_VERSION = 1
+# 2: picks and corrections train the model (docs/decisions/0025, step 5).
+TERMS_VERSION = 2
+
+PICK = "pick"  # the purpose of a pick round
+MAX_CORRECTION_CHARS = 2000
 
 Check = Literal["good", "wrong"]
+Side = Literal["a", "b"]
+Choice = Literal["a", "b", "both", "neither"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS raters (
@@ -54,6 +65,7 @@ CREATE TABLE IF NOT EXISTS items (
     source TEXT NOT NULL,
     translation TEXT NOT NULL,
     check_kind TEXT,
+    alternative TEXT,
     PRIMARY KEY (round, row)
 );
 CREATE TABLE IF NOT EXISTS scores (
@@ -66,18 +78,41 @@ CREATE TABLE IF NOT EXISTS scores (
     PRIMARY KEY (round, row, rater_id),
     FOREIGN KEY (round, row) REFERENCES items(round, row)
 );
+CREATE TABLE IF NOT EXISTS picks (
+    round TEXT NOT NULL,
+    row TEXT NOT NULL,
+    rater_id TEXT NOT NULL REFERENCES raters(id),
+    choice TEXT NOT NULL CHECK (choice IN ('a', 'b', 'both', 'neither')),
+    correction TEXT,
+    at TEXT NOT NULL,
+    PRIMARY KEY (round, row, rater_id),
+    FOREIGN KEY (round, row) REFERENCES items(round, row)
+);
 """
 
 
 class Item(BaseModel):
-    """One row to score, as the pipeline publishes it."""
+    """One row, as the pipeline publishes it.
+
+    A pick row has an alternative: it shows `translation` as A and `alternative`
+    as B. A hidden check in a pick round names the side the rater should pick.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     row: str = Field(min_length=1)
     source: str = Field(min_length=1)
     translation: str
-    check: Check | None = None
+    check: Check | Side | None = None
+    alternative: str | None = None
+
+    @model_validator(mode="after")
+    def _check_fits(self) -> "Item":
+        if self.check in ("a", "b") and self.alternative is None:
+            raise ValueError(f"row {self.row}: a side check needs two translations")
+        if self.check in ("good", "wrong") and self.alternative is not None:
+            raise ValueError(f"row {self.row}: a pick row's check names a side")
+        return self
 
 
 class Score(BaseModel):
@@ -87,6 +122,16 @@ class Score(BaseModel):
     rater_id: str
     adequacy: int = Field(ge=1, le=5)
     fluency: int = Field(ge=1, le=5)
+
+
+class Pick(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    row: str
+    rater_id: str
+    choice: Choice
+    correction: str | None = Field(default=None, min_length=1, max_length=MAX_CORRECTION_CHARS)
+    at: str
 
 
 @dataclass(frozen=True)
@@ -109,6 +154,7 @@ class Task:
     translation: str
     done: int
     total: int
+    alternative: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +164,7 @@ class Collected:
     complete: bool
     scores: list[Score]
     finished: list[str]
+    picks: list[Pick] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -151,6 +198,10 @@ class RaterStore:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(_SCHEMA)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(items)")}
+        if "alternative" not in columns:  # a database from before pick rounds
+            self._db.execute("ALTER TABLE items ADD COLUMN alternative TEXT")
+            self._db.commit()
         self._lock = threading.Lock()
         self._after_write = after_write
 
@@ -214,9 +265,10 @@ class RaterStore:
         return changed.rowcount == 1
 
     def forget(self, rater_id: str) -> int:
-        """Remove a rater's scores and turn off their link, at their request."""
+        """Remove a rater's scores and picks and turn off their link, at their request."""
         with self._write() as db:
             removed = db.execute("DELETE FROM scores WHERE rater_id = ?", (rater_id,)).rowcount
+            removed += db.execute("DELETE FROM picks WHERE rater_id = ?", (rater_id,)).rowcount
             db.execute("UPDATE raters SET active = 0 WHERE id = ?", (rater_id,))
         return removed
 
@@ -237,6 +289,8 @@ class RaterStore:
         rows = list(items)
         if not rows:
             raise ValueError(f"{name} has no rows")
+        if any((item.alternative is not None) != (purpose == PICK) for item in rows):
+            raise ValueError(f"{name}: every row of a pick round, and only those, has two")
         if len({item.row for item in rows}) != len(rows):
             raise ValueError(f"{name} repeats a row id")
         with self._write() as db:
@@ -245,9 +299,9 @@ class RaterStore:
             ).fetchone()
             if existing is not None:
                 stored = [
-                    Item(row=r, source=s, translation=t, check=c)
-                    for r, s, t, c in db.execute(
-                        "SELECT row, source, translation, check_kind FROM items "
+                    Item(row=r, source=s, translation=t, check=c, alternative=b)
+                    for r, s, t, c, b in db.execute(
+                        "SELECT row, source, translation, check_kind, alternative FROM items "
                         "WHERE round = ? ORDER BY position",
                         (name,),
                     )
@@ -261,10 +315,19 @@ class RaterStore:
                 (name, language, purpose, raters_needed, _now()),
             )
             db.executemany(
-                "INSERT INTO items (round, row, position, source, translation, check_kind) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO items "
+                "(round, row, position, source, translation, check_kind, alternative) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (name, item.row, index, item.source, item.translation, item.check)
+                    (
+                        name,
+                        item.row,
+                        index,
+                        item.source,
+                        item.translation,
+                        item.check,
+                        item.alternative,
+                    )
                     for index, item in enumerate(rows)
                 ],
             )
@@ -284,15 +347,16 @@ class RaterStore:
         """The rater's next unscored row, in the oldest open round of their language."""
         with self._read() as db:
             rounds = db.execute(
-                "SELECT name FROM rounds WHERE language = ? AND closed_at IS NULL "
+                "SELECT name, purpose FROM rounds WHERE language = ? AND closed_at IS NULL "
                 "ORDER BY created_at, name",
                 (rater.language,),
             ).fetchall()
-            for (name,) in rounds:
+            for name, purpose in rounds:
+                answers = _answers(purpose)
                 found = db.execute(
-                    "SELECT row, source, translation FROM items WHERE round = ? AND row NOT IN "
-                    "(SELECT row FROM scores WHERE round = ? AND rater_id = ?) "
-                    "ORDER BY position LIMIT 1",
+                    "SELECT row, source, translation, alternative FROM items "
+                    f"WHERE round = ? AND row NOT IN (SELECT row FROM {answers} "
+                    "WHERE round = ? AND rater_id = ?) ORDER BY position LIMIT 1",
                     (name, name, rater.id),
                 ).fetchone()
                 if found is None:
@@ -301,10 +365,10 @@ class RaterStore:
                     "SELECT COUNT(*) FROM items WHERE round = ?", (name,)
                 ).fetchone()
                 (done,) = db.execute(
-                    "SELECT COUNT(*) FROM scores WHERE round = ? AND rater_id = ?",
+                    f"SELECT COUNT(*) FROM {answers} WHERE round = ? AND rater_id = ?",
                     (name, rater.id),
                 ).fetchone()
-                return Task(name, found[0], found[1], found[2], done, total)
+                return Task(name, found[0], found[1], found[2], done, total, found[3])
         return None
 
     def submit(self, rater: Rater, round_name: str, row: str, adequacy: int, fluency: int) -> None:
@@ -314,8 +378,8 @@ class RaterStore:
             found = db.execute(
                 "SELECT 1 FROM items JOIN rounds ON rounds.name = items.round "
                 "WHERE items.round = ? AND items.row = ? AND rounds.language = ? "
-                "AND rounds.closed_at IS NULL",
-                (round_name, row, rater.language),
+                "AND rounds.closed_at IS NULL AND rounds.purpose != ?",
+                (round_name, row, rater.language, PICK),
             ).fetchone()
             if found is None:
                 raise KeyError(f"{round_name}/{row} is not an open row for {rater.language}")
@@ -326,22 +390,55 @@ class RaterStore:
                 (round_name, row, rater.id, adequacy, fluency, _now()),
             )
 
+    def submit_pick(
+        self, rater: Rater, round_name: str, row: str, choice: str, correction: str = ""
+    ) -> None:
+        """Pick in one row, with an optional correction. A second answer replaces the first."""
+        text = correction.strip() or None
+        Pick(row=row, rater_id=rater.id, choice=choice, correction=text, at=_now())
+        with self._write() as db:
+            found = db.execute(
+                "SELECT 1 FROM items JOIN rounds ON rounds.name = items.round "
+                "WHERE items.round = ? AND items.row = ? AND rounds.language = ? "
+                "AND rounds.closed_at IS NULL AND rounds.purpose = ?",
+                (round_name, row, rater.language, PICK),
+            ).fetchone()
+            if found is None:
+                raise KeyError(f"{round_name}/{row} is not an open pick for {rater.language}")
+            db.execute(
+                "INSERT INTO picks (round, row, rater_id, choice, correction, at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (round, row, rater_id) DO UPDATE SET "
+                "choice = excluded.choice, correction = excluded.correction, at = excluded.at",
+                (round_name, row, rater.id, choice, text, _now()),
+            )
+
     # --- results ---
 
     def collect(self, name: str) -> Collected:
         """Scores from every rater who has scored the whole round."""
         with self._read() as db:
-            meta = db.execute("SELECT raters_needed FROM rounds WHERE name = ?", (name,)).fetchone()
+            meta = db.execute(
+                "SELECT raters_needed, purpose FROM rounds WHERE name = ?", (name,)
+            ).fetchone()
             if meta is None:
                 raise KeyError(f"no round named {name}")
             (total,) = db.execute("SELECT COUNT(*) FROM items WHERE round = ?", (name,)).fetchone()
             finished = [
                 rater_id
                 for (rater_id,) in db.execute(
-                    "SELECT rater_id FROM scores WHERE round = ? GROUP BY rater_id "
-                    "HAVING COUNT(*) = ? ORDER BY rater_id",
+                    f"SELECT rater_id FROM {_answers(meta[1])} WHERE round = ? "
+                    "GROUP BY rater_id HAVING COUNT(*) = ? ORDER BY rater_id",
                     (name, total),
                 )
+            ]
+            picks = [
+                Pick(row=row, rater_id=rater_id, choice=choice, correction=correction, at=at)
+                for row, rater_id, choice, correction, at in db.execute(
+                    "SELECT row, rater_id, choice, correction, at FROM picks WHERE round = ? "
+                    "ORDER BY rater_id, row",
+                    (name,),
+                )
+                if rater_id in finished
             ]
             scores = [
                 Score(row=row, rater_id=rater_id, adequacy=adequacy, fluency=fluency)
@@ -352,7 +449,7 @@ class RaterStore:
                 )
                 if rater_id in finished
             ]
-        return Collected(len(finished) >= meta[0], scores, finished)
+        return Collected(len(finished) >= meta[0], scores, finished, picks)
 
     def progress(self) -> list[RoundProgress]:
         """Each round, how far each rater has got, and how they did on the hidden checks."""
@@ -363,20 +460,22 @@ class RaterStore:
             ).fetchall()
             found = []
             for name, language, purpose, needed, closed in rounds:
+                answers = _answers(purpose)
                 (rows,) = db.execute(
                     "SELECT COUNT(*) FROM items WHERE round = ?", (name,)
                 ).fetchone()
                 by_rater = dict(
                     db.execute(
-                        "SELECT rater_id, COUNT(*) FROM scores WHERE round = ? "
+                        f"SELECT rater_id, COUNT(*) FROM {answers} WHERE round = ? "
                         "GROUP BY rater_id ORDER BY rater_id",
                         (name,),
                     ).fetchall()
                 )
+                answer = "choice" if answers == "picks" else "adequacy"
                 checks = db.execute(
-                    "SELECT scores.rater_id, items.check_kind, scores.adequacy FROM scores "
-                    "JOIN items ON items.round = scores.round AND items.row = scores.row "
-                    "WHERE scores.round = ? AND items.check_kind IS NOT NULL",
+                    f"SELECT a.rater_id, items.check_kind, a.{answer} FROM {answers} AS a "
+                    "JOIN items ON items.round = a.round AND items.row = a.row "
+                    "WHERE a.round = ? AND items.check_kind IS NOT NULL",
                     (name,),
                 ).fetchall()
                 found.append(
@@ -394,13 +493,24 @@ class RaterStore:
         return found
 
 
-def _pass_rate(rater: str, checks: list[tuple[str, str, int]]) -> float | None:
-    """The same rule as the spreadsheet's hidden checks (flywheel.evals.rating)."""
-    mine = [(kind, adequacy) for who, kind, adequacy in checks if who == rater]
+def _answers(purpose: str) -> str:
+    """The table a round's answers are in."""
+    return "picks" if purpose == PICK else "scores"
+
+
+def check_passed(kind: str, answer: int | str) -> bool:
+    """A scored check uses the spreadsheet's rule (flywheel.evals.rating). A pick check
+    passes when the rater picked the side it names: the other is a translation of a
+    different sentence."""
+    if kind == "good":
+        return isinstance(answer, int) and answer >= GOOD_CHECK_MIN
+    if kind == "wrong":
+        return isinstance(answer, int) and answer <= WRONG_CHECK_MAX
+    return answer == kind
+
+
+def _pass_rate(rater: str, checks: list[tuple[str, str, int | str]]) -> float | None:
+    mine = [(kind, answer) for who, kind, answer in checks if who == rater]
     if not mine:
         return None
-    passed = sum(
-        adequacy >= GOOD_CHECK_MIN if kind == "good" else adequacy <= WRONG_CHECK_MAX
-        for kind, adequacy in mine
-    )
-    return passed / len(mine)
+    return sum(check_passed(kind, answer) for kind, answer in mine) / len(mine)

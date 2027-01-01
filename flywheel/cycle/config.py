@@ -11,9 +11,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from flywheel import languages
+from flywheel.datasets.config import NEVER_TRAIN_ON
 from flywheel.languages import Language
 from flywheel.train.config import GateConfig, Hyperparameters, Strict
 
@@ -75,11 +76,28 @@ class Onboarding(Strict):
     min_agreement_pairs: int = Field(ge=1)
 
 
+class Picks(Strict):
+    """Pick rounds in the rater app, for a live language with a speaker (0025, step 5)."""
+
+    sentences: int = Field(ge=10, description="New public sentences in each round.")
+    checks: int = Field(ge=1, description="Hidden checks, a FLORES dev reference on one side.")
+    rival: AppModel = Field(description="The app model the live version is paired with.")
+    pool: int = Field(ge=100, description="Sentences drawn from each shared source for picks.")
+    max_cost_usd: float = Field(gt=0, description="For the rival's translations of a round.")
+
+    @model_validator(mode="after")
+    def _rival_may_train(self) -> "Picks":
+        if self.rival.id in NEVER_TRAIN_ON:
+            raise ValueError(f"{self.rival.id}'s answers may not train, so it can't be the rival")
+        return self
+
+
 class CycleConfig(Strict):
     budget: Budget
     run: RunTemplate
     evaluation: Evaluation
     onboarding: Onboarding
+    picks: Picks
 
     @classmethod
     def from_toml(cls, path: Path) -> "CycleConfig":

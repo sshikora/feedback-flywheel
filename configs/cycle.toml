@@ -52,3 +52,17 @@ id = "deepseek/deepseek-v4.1-flash-1017"
 
 [[onboarding.app_models]]
 id = "google/gemma-4-31b-it"
+
+# Pick rounds in the rater app (docs/decisions/0025, step 5). While a language is live and
+# has a speaker who accepted the current terms, the daily job keeps one round open. It
+# makes the next once the last is finished: the live version and the rival each
+# translate new public sentences, drawn after the teacher's, so a round costs what the
+# live version's Modal call does (at most about $0.54) plus the rival's few cents.
+[picks]
+sentences = 40               # new sentences in each round
+checks = 4                   # hidden checks: a FLORES dev reference against another sentence's
+pool = 2000                  # sentences drawn for picks from each shared English source
+max_cost_usd = 0.25          # for the rival's translations of one round
+
+[picks.rival]                # an app model whose answers may train (docs/decisions/0017)
+id = "google/gemma-4-31b-it"

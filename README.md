@@ -139,7 +139,7 @@ uv run flywheel remote sheet <name>           # the blind audit sheet, if the ra
 uv run flywheel remote audit <name> <scored.csv>
 ```
 
-Native speakers score in the rater app, a small FastAPI service on Modal that scales to zero ([0025](docs/decisions/0025-many-languages.md)). Each rater opens a private link, accepts the terms and scores one row at a time, blind. When a version goes live, the daily job publishes its audit to the app. Once a rater has finished it, the next pass imports the scores and keeps the version or rolls it back.
+Native speakers score in the rater app, a small FastAPI service on Modal that scales to zero ([0025](docs/decisions/0025-many-languages.md)). Each rater opens a private link, accepts the terms and scores one row at a time, blind. When a version goes live, the daily job publishes its audit to the app. Once a rater has finished it, the next pass imports the scores and keeps the version or rolls it back. While a language is live, the job also keeps a pick round open. The speaker picks the better of the live version's translation and a rival's, on public sentences the model never trained on, and can write their own. Picks and corrections count toward the language's next run like app votes, so a language can improve with no app traffic. Each round costs at most about $0.80.
 
 ```sh
 uv run flywheel raters deploy                 # once

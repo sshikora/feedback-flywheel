@@ -6,7 +6,7 @@ with the language's name.
 
 from html import escape
 
-from flywheel.raters.store import RoundProgress, Task
+from flywheel.raters.store import MAX_CORRECTION_CHARS, RoundProgress, Task
 
 _STYLE = """
 body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 1rem;
@@ -26,7 +26,17 @@ button { font: inherit; padding: .6rem 1.4rem; border: 0; border-radius: 6px;
 table { border-collapse: collapse; width: 100%; font-size: .9rem; }
 td, th { border-bottom: 1px solid #ddd; padding: .35rem; text-align: left; }
 details { margin: 1rem 0; }
+textarea { font: inherit; width: 100%; box-sizing: border-box; min-height: 5rem;
+           padding: .5rem; border: 1px solid #ddd; border-radius: 6px; }
+.hint { color: #555; font-size: .9rem; margin: .25rem 0; }
 """
+
+CHOICES = [
+    ("a", "A is better"),
+    ("b", "B is better"),
+    ("both", "Both are equally good"),
+    ("neither", "Neither is right"),
+]
 
 ADEQUACY = [
     "All of the meaning is there",
@@ -79,27 +89,45 @@ def guide(language: str) -> str:
     )
 
 
+def pick_guide(language: str) -> str:
+    return (
+        f"<p>Each row shows an English sentence and two translations into {escape(language)}, "
+        "A and B. You won't know which system wrote either. Pick the one that says what the "
+        "English says, in natural "
+        f"{escape(language)}. If they are equally good, say so.</p>"
+        "<p>If the one you picked has a mistake, or neither is right, write the translation "
+        "as you would say it in the box. It doesn't need to be perfect, only right and "
+        "natural. Leave the box empty when the one you picked is fine. These translations "
+        "train the model, so please write only the translation, and nothing private.</p>"
+        "<p>Some rows are checks, where one translation is of a different sentence.</p>"
+    )
+
+
 def terms(token: str, rater_id: str, language: str) -> str:
     body = (
         "<h1>Before you start</h1>"
         f"<p>Thank you for helping. You'll score translations from English into "
-        f"{escape(language)}, one at a time.</p>"
+        f"{escape(language)}, and pick the better of two, one at a time.</p>"
         "<ul>"
         "<li>The sentences are public text, such as news articles and example sentences. "
         "You won't see anything a person typed into the translation app.</li>"
         "<li>Your scores decide which version of the model people get at "
         "translate.moretosay.org, check the translations we train new models on, and test "
         "the automatic judge so your language can improve on its own.</li>"
-        "<li>Scores in these test rounds stay out of training, so the test stays fair. They "
-        "may be published as totals and averages, never with your name.</li>"
+        "<li>Your picks, and the translations you write, train new versions of the model. "
+        "Your translations may come back, word for word or close to it, when the model "
+        "translates for people at translate.moretosay.org.</li>"
+        "<li>Scores stay out of training, so the tests stay fair. Scores and picks may be "
+        "published as totals and averages, never with your name.</li>"
         f"<li>Your name and email aren't asked for or kept. Here you are {escape(rater_id)}. "
         "Anyone with your link can score as you, so keep it to yourself.</li>"
         "<li>You can stop at any time. Ask the person who invited you if you'd like your scores "
         "removed.</li>"
         "</ul>"
         f"<details open><summary>How to score</summary>{guide(language)}</details>"
+        f"<details><summary>How to pick</summary>{pick_guide(language)}</details>"
         f"<form method='post' action='/r/{escape(token)}/terms'>"
-        "<button type='submit'>I agree, start scoring</button></form>"
+        "<button type='submit'>I agree, start</button></form>"
     )
     return page("Before you start", body)
 
@@ -114,6 +142,8 @@ def _scale(name: str, labels: list[str]) -> str:
 
 
 def task(token: str, item: Task, language: str) -> str:
+    if item.alternative is not None:
+        return pick(token, item, language)
     action = f"/r/{escape(token)}/score/{escape(item.round)}/{escape(item.row)}"
     body = (
         f"<p class='progress'>{item.done + 1} of {item.total}</p>"
@@ -128,6 +158,33 @@ def task(token: str, item: Task, language: str) -> str:
         f"{_scale('fluency', _fluency(language))}</fieldset>"
         "<button type='submit'>Next</button></form>"
         f"<details><summary>How to score</summary>{guide(language)}</details>"
+    )
+    return page(f"{item.done + 1} of {item.total}", body)
+
+
+def pick(token: str, item: Task, language: str) -> str:
+    assert item.alternative is not None
+    action = f"/r/{escape(token)}/pick/{escape(item.round)}/{escape(item.row)}"
+    options = "".join(
+        f"<label><input type='radio' name='choice' value='{value}' required> {escape(text)}</label>"
+        for value, text in CHOICES
+    )
+    body = (
+        f"<p class='progress'>{item.done + 1} of {item.total}</p>"
+        "<div class='label'>English</div>"
+        f"<div class='text' lang='en'>{escape(item.source)}</div>"
+        f"<div class='label'>A</div><div class='text'>{escape(item.translation)}</div>"
+        f"<div class='label'>B</div><div class='text'>{escape(item.alternative)}</div>"
+        f"<form method='post' action='{action}'>"
+        f"<fieldset><legend>Which is the better {escape(language)}?</legend>"
+        f"<div class='scale'>{options}</div></fieldset>"
+        "<fieldset><legend>Your translation (optional)</legend>"
+        "<p class='hint'>If the one you picked has a mistake, or neither is right, write it "
+        "as you would say it. Leave this empty if the one you picked is fine.</p>"
+        f"<textarea name='correction' maxlength='{MAX_CORRECTION_CHARS}'></textarea>"
+        "</fieldset>"
+        "<button type='submit'>Next</button></form>"
+        f"<details><summary>How to pick</summary>{pick_guide(language)}</details>"
     )
     return page(f"{item.done + 1} of {item.total}", body)
 

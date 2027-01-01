@@ -34,5 +34,7 @@ In the rater app, some rounds show two translations of each sentence, A and B, i
 
 If the one you picked has a mistake, or neither is right, write the translation as you would say it in the box. It doesn't need to be perfect, only right and natural. Leave the box empty when the one you picked is fine. These translations train the model, so write only the translation, and nothing private.
 
+When you are near the end of a set, the next one is made for you. If you finish before it's ready, the page says so and checks again every minute. Each language has a daily limit, so a fast day can end with "Today's set is done": more comes the next day.
+
 Some rows are checks, where one translation is of a different sentence.
 

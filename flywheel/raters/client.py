@@ -28,6 +28,8 @@ class RaterApp(Protocol):
 
     def overview(self) -> dict[str, Any]: ...
 
+    def set_pick_state(self, language: str, state: str) -> None: ...
+
 
 class _Remote:
     """The deployed app, called from this Modal workspace."""
@@ -55,6 +57,9 @@ class _Remote:
 
     def overview(self) -> dict[str, Any]:
         return dict(self._handle.overview.remote())
+
+    def set_pick_state(self, language: str, state: str) -> None:
+        self._handle.set_pick_state.remote(language, state)
 
     def url(self) -> str:
         return str(self._handle.web.get_web_url())

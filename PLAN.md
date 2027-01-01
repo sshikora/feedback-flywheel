@@ -179,7 +179,7 @@ A small web app for native speakers to score and correct model output, in `flywh
 - **Privacy.** Raters get a pseudonymous `rater_id` and a random invite token, stored hashed. The app stores no names. An email address is optional, for signing in and for notes, and it stays in the rater app's database, never in exports, events or the repo (`docs/decisions/0026`). Its database lives outside the repo. Raters see public text only (`docs/decisions/0009`).
 - **Hosting.** The cheapest small host that can hold a SQLite file, running only during rating rounds. Results are exported to local files when a round closes.
 - **Other languages.** A second pair needs config, a rater, a FLORES set and its own license and metric checks, but no new app code. It waits until Cebuano has worked end to end.
-- **Keeping speakers** (`docs/decisions/0026`, accepted, not built yet).
+- **Keeping speakers** (`docs/decisions/0026`, accepted; step 1 built).
   - Work stays ready ahead of a speaker: the next pick round is made when fewer than 10 rows are left, inside a daily pick budget for each language.
   - Speakers see their own progress, including which live versions trained on their work.
   - A speaker can add an email and sign in with a link, so a lost link doesn't split their history.

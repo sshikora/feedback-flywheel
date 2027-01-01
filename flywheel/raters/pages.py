@@ -57,11 +57,13 @@ def _fluency(language: str) -> list[str]:
     ]
 
 
-def page(title: str, body: str) -> str:
+def page(title: str, body: str, refresh: int | None = None) -> str:
+    """A page. With `refresh`, the browser loads it again after that many seconds."""
+    again = f"<meta http-equiv='refresh' content='{refresh}'>" if refresh else ""
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<meta name='robots' content='noindex'>"
+        f"<meta name='robots' content='noindex'>{again}"
         f"<title>{escape(title)}</title><style>{_STYLE}</style></head>"
         f"<body>{body}</body></html>"
     )
@@ -188,6 +190,29 @@ def pick(token: str, item: Task, language: str) -> str:
         f"<details><summary>How to pick</summary>{pick_guide(language)}</details>"
     )
     return page(f"{item.done + 1} of {item.total}", body)
+
+
+PREPARING_REFRESH_SECONDS = 60
+
+
+def preparing() -> str:
+    """While the next pick round is being made."""
+    return page(
+        "Next set coming",
+        "<h1>The next set is being prepared</h1><p>Thank you for everything so far. "
+        "New sentences are being translated for you, which usually takes a few minutes. "
+        "This page checks again every minute, so you can leave it open.</p>",
+        refresh=PREPARING_REFRESH_SECONDS,
+    )
+
+
+def today() -> str:
+    """When the day's pick rounds are used up."""
+    return page(
+        "Done for today",
+        "<h1>Today's set is done, thank you</h1><p>That's everything for today. "
+        "More will be here tomorrow: keep this link and come back any time.</p>",
+    )
 
 
 def done() -> str:

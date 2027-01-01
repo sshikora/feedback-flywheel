@@ -728,7 +728,7 @@ def _translate_on_modal(
         call_id = str(pending["call_id"])
         typer.echo(f"{spec.id}: collecting {call_id}, started by an earlier run")
     else:
-        worst = hosted.worst_case_usd()
+        worst = hosted.worst_case_usd(len(segments))
         if worst > left_usd:
             typer.echo(
                 f"stopped: {spec.id} could cost up to ${worst:.2f}, and ${left_usd:.2f} is left.",
@@ -1832,15 +1832,17 @@ def _pick_pool(data_dir: Path, size: int, cache_dir: Path = Path(".cache")) -> l
 
 
 def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
-    """Keep one pick round open for a live language with a speaker (0025, step 5).
+    """Keep pick rounds ready ahead of a live language's speakers (0025 step 5, 0026).
 
-    A finished round's picks and corrections become events that may train, and the
-    next round is made: the live version and the rival translate new sentences from
-    the pick pool. One round is open at a time, so spending follows the speakers' work.
+    Finished rounds' picks and corrections become events that may train. A new round
+    is made when a speaker who accepted the terms has fewer than `PICKS_AHEAD` rows
+    left, with at most `MAX_OPEN_PICKS` open: the live version and the rival
+    translate new sentences from the pick pool, inside the day's pick budget. The
+    rater app is told what happened, so a waiting speaker sees why.
     """
     from flywheel.cycle import configs as cycle_configs
     from flywheel.cycle import ledger
-    from flywheel.raters.store import PICK
+    from flywheel.raters.store import MAX_OPEN_PICKS, PICK, PICKS_AHEAD
 
     app = _rater_app()
     if app is None:
@@ -1851,22 +1853,28 @@ def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
     state: dict[str, Any] = (
         json.loads(state_path.read_text(encoding="utf-8"))
         if state_path.exists()
-        else {"made": 0, "open": None, "translating": None, "used": []}
+        else {"made": 0, "open": [], "translating": None, "used": []}
     )
+    if not isinstance(state["open"], list):  # one round at a time, before 0026
+        state["open"] = [state["open"]] if state["open"] else []
     said: list[str] = []
 
-    if state["open"]:
-        name = state["open"]
+    def answer(pick_state: str, *messages: str) -> list[str]:
+        if spend:  # a pass without spending leaves the app as it was
+            app.set_pick_state(code, pick_state)
+        return [*said, *messages]
+
+    for name in list(state["open"]):
         collected = app.collect(name)
         if not collected["complete"]:
-            return [f"{name} is open, waiting for a speaker"]
+            continue
         directory = data_dir / "ratings" / name
         key = json.loads((directory / "key.json").read_text(encoding="utf-8"))
         converted = picks.to_events(collected["picks"], key, name, each.language.source or "", code)
         write_json(directory / "picks.json", collected["picks"])
         _store_events(converted.events, name, data_dir, code)
         app.close_round(name)
-        state["open"] = None
+        state["open"].remove(name)
         write_json(state_path, state)
         counts = ", ".join(f"{count} {kind}" for kind, count in sorted(converted.counts.items()))
         said.append(f"{name} is finished ({counts}); {len(converted.events)} may train")
@@ -1877,34 +1885,58 @@ def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
     finally:
         registry.close()
     if live is None:
-        return said
-    speakers = [r for r in app.overview()["raters"] if r[1] == code and r[3]]
+        return answer("stopped")
+    overview = app.overview()
+    speakers = [r[0] for r in overview["raters"] if r[1] == code and r[2] and r[3]]
     if not speakers:
-        return [*said, "no active speaker, so no pick round"]
+        return answer("stopped", "no speaker has accepted the terms, so no pick round")
 
     name = picks.round_name(code, state["made"] + 1)
     eval_set = data_dir / "eval" / f"{name}.jsonl"
     config_path = data_dir / "cycle" / "configs" / f"picks.{name}.toml"
     live_id = cycle_configs.model_id(live.id)
     if state["translating"] != name:
-        if not spend:
-            return [*said, f"{name} would start here with spending allowed"]
-        if not os.environ.get("OPENROUTER_API_KEY"):
-            return [*said, f"{name} needs OPENROUTER_API_KEY for the rival, {rules.rival.id}"]
-        ledger_path = layout.ledger_path(data_dir)
+        open_rounds = [
+            r
+            for r in overview["rounds"]
+            if r["name"] in state["open"] and r["purpose"] == PICK and not r["closed"]
+        ]
         left = min(
+            sum(r["rows"] - r["by_rater"].get(speaker, 0) for r in open_rounds)
+            for speaker in speakers
+        )
+        if state["open"] and (left >= PICKS_AHEAD or len(state["open"]) >= MAX_OPEN_PICKS):
+            opened = ", ".join(state["open"])
+            return answer("ready", f"{opened} open, {left} rows left; waiting for a speaker")
+        if not spend:
+            return answer("stopped", f"{name} would start here with spending allowed")
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            return answer(
+                "stopped", f"{name} needs OPENROUTER_API_KEY for the rival, {rules.rival.id}"
+            )
+        ledger_path = layout.ledger_path(data_dir)
+        need = hosted.worst_case_usd(rules.sentences) + rules.max_cost_usd
+        left_usd = min(
             each.config.budget.monthly_usd - ledger.spent_in_month(ledger_path),
             each.monthly_usd - ledger.spent_in_month(ledger_path, language=code),
         )
-        need = hosted.worst_case_usd() + rules.max_cost_usd
-        if need > left:
-            return [*said, f"{name} could cost ${need:.2f} and ${left:.2f} is left; next month"]
+        if need > left_usd:
+            return answer(
+                "stopped", f"{name} could cost ${need:.2f} and ${left_usd:.2f} is left; next month"
+            )
+        today = rules.daily_usd - ledger.spent_today(ledger_path, code, "picks")
+        if need > today:
+            return answer(
+                "today",
+                f"{name} could cost ${need:.2f} and ${today:.2f} of today's pick budget "
+                "is left; tomorrow",
+            )
         used = set(state["used"])
         sentences = [text for text in _pick_pool(data_dir, rules.pool) if text.id not in used][
             : rules.sentences
         ]
         if len(sentences) < rules.sentences:
-            return [*said, "the pick pool is used up; raise [picks] pool to draw more"]
+            return answer("stopped", "the pick pool is used up; raise [picks] pool to draw more")
         write_jsonl(
             eval_set,
             [
@@ -1929,11 +1961,11 @@ def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
         state["used"] = [*state["used"], *(text.id for text in sentences)]
         write_json(state_path, state)
     if not spend:
-        return [*said, f"{name} is ready to translate; run with spending allowed"]
+        return answer("stopped", f"{name} is ready to translate; run with spending allowed")
     try:
         eval_translate(config_path, None, True, data_dir)
     except typer.Exit:
-        return [*said, f"{name}'s translations didn't finish; the next pass carries on"]
+        return answer("ready", f"{name}'s translations didn't finish; the next pass carries on")
     records = translating.read_translations(data_dir / "runs" / name / "translations.jsonl")
     cost = sum(record.cost_usd for record in records.values())
     ledger.record(layout.ledger_path(data_dir), name, code, "picks", cost)
@@ -1948,14 +1980,42 @@ def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
     made = picks.build(name, sentences, outputs, live_id, rules.rival.id, good, rules.checks)
     write_json(data_dir / "ratings" / name / "key.json", made.key)
     app.publish(name, code, PICK, made.items, 1)
-    state.update(made=state["made"] + 1, open=name, translating=None)
+    state.update(made=state["made"] + 1, open=[*state["open"], name], translating=None)
     write_json(state_path, state)
     left_out = sum(made.dropped.values())
-    return [
-        *said,
+    return answer(
+        "ready",
         f"{name} is open: {len(made.items)} rows, {left_out} sentences left out "
         f"(the same, or a translation missing), ${cost:.2f}",
-    ]
+    )
+
+
+def _carried_live(lang: languages.Language, data_dir: Path) -> bool:
+    """Whether the cycle carries a language as live: its status is live, or its
+    onboarding reached a live version."""
+    from flywheel.cycle import onboarding
+
+    if lang.status == "live":
+        return True
+    return (
+        lang.status == "onboarding"
+        and onboarding.OnboardingState.load(layout.onboarding_path(data_dir, lang.code)).stage
+        == "live"
+    )
+
+
+def _note_picks(each: LanguagePlan, messages: list[str], data_dir: Path) -> None:
+    """Print the pick step's messages and keep them in the language's cycle log."""
+    from flywheel.cycle.run import CycleState
+
+    if not messages:
+        return
+    path = layout.state_path(data_dir, each.code)
+    log = CycleState.load(path)
+    for message in messages:
+        log.note(message)
+        typer.echo(f"{each.code}: {message}")
+    log.save(path)
 
 
 def _judge_trusted(data_dir: Path, code: str) -> bool | None:
@@ -2245,23 +2305,14 @@ def cycle(
     """
     from flywheel.cycle import onboarding
     from flywheel.cycle.config import plan
-    from flywheel.cycle.run import CycleState, Settings, advance
+    from flywheel.cycle.run import Settings, advance
 
     settings = CycleConfig.from_toml(config)
     _require_migrated(data_dir)
     chosen = _cycle_languages(language)
-    # A language whose onboarding reached a live version is carried like a live one.
-    graduated = [
-        lang
-        for lang in chosen
-        if lang.status == "onboarding"
-        and onboarding.OnboardingState.load(layout.onboarding_path(data_dir, lang.code)).stage
-        == "live"
-    ]
-    plans = [
-        plan(settings, lang.code) for lang in chosen if lang.status == "live" or lang in graduated
-    ]
-    joining = [lang for lang in chosen if lang.status == "onboarding" and lang not in graduated]
+    carried = [lang for lang in chosen if _carried_live(lang, data_dir)]
+    plans = [plan(settings, lang.code) for lang in carried]
+    joining = [lang for lang in chosen if lang.status == "onboarding" and lang not in carried]
     for lang in chosen:
         if lang.status == "paused":
             typer.echo(f"{lang.code}: paused")
@@ -2294,13 +2345,7 @@ def cycle(
         for message in run_settings.messages:
             typer.echo(f"{each.code}: {message}")
         typer.echo(f"{each.code}: stage {state.stage}" + (f" ({state.run})" if state.run else ""))
-        picked = _picks_step(each, data_dir, yes)
-        if picked:
-            log = CycleState.load(layout.state_path(data_dir, each.code))
-            for message in picked:
-                log.note(message)
-                typer.echo(f"{each.code}: {message}")
-            log.save(layout.state_path(data_dir, each.code))
+        _note_picks(each, _picks_step(each, data_dir, yes), data_dir)
     for lang in joining:
         joined = onboarding.Settings(
             rules=settings.onboarding,
@@ -2316,6 +2361,32 @@ def cycle(
         for message in joined.messages:
             typer.echo(f"{lang.code}: {message}")
         typer.echo(f"{lang.code}: onboarding, at {found.stage}")
+
+
+@app.command("picks")
+def picks_now(
+    tgt: LanguageArgument,
+    config: Annotated[Path, typer.Option(help="The cycle TOML file.")] = Path("configs/cycle.toml"),
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Allow spending, inside the day's pick budget.")
+    ] = False,
+    data_dir: DataDir = Path("data"),
+) -> None:
+    """Collect finished pick rounds for a live language and make the next, as the daily
+    pass does. The rater app starts this when a speaker is running out of rows."""
+    from flywheel.cycle.config import plan
+
+    settings = CycleConfig.from_toml(config)
+    _require_migrated(data_dir)
+    lang = _target(tgt)
+    if not _carried_live(lang, data_dir):
+        typer.echo(f"{lang.code}: not live, so no pick rounds")
+        app = _rater_app()
+        if app is not None and yes:
+            app.set_pick_state(lang.code, "stopped")
+        return
+    each = plan(settings, lang.code)
+    _note_picks(each, _picks_step(each, data_dir, yes), data_dir)
 
 
 @app.command()

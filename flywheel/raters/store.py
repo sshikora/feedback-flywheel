@@ -12,6 +12,11 @@ rater's pass rate while a round is still open. A rater never sees that.
 
 Raters are pseudonymous. An invite token is shown once and stored only as its
 hash, so the database alone can't be used to score as someone.
+
+Pick rounds stay ready ahead of a speaker (docs/decisions/0026): when one has
+fewer than `PICKS_AHEAD` rows left, the app asks the cycle for the next round, no
+more often than every `ASK_EVERY`, and shows that it's being made. The cycle says
+back when a day's pick budget is used up, so the page can say when more will come.
 """
 
 import hashlib
@@ -21,9 +26,9 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -35,10 +40,16 @@ TERMS_VERSION = 2
 
 PICK = "pick"  # the purpose of a pick round
 MAX_CORRECTION_CHARS = 2000
+PICKS_AHEAD = 10  # ask for the next pick round when a speaker has fewer rows left
+MAX_OPEN_PICKS = 2  # pick rounds open at once in one language
+ASK_EVERY = timedelta(minutes=30)  # also how long the page says a round is being made
 
 Check = Literal["good", "wrong"]
 Side = Literal["a", "b"]
 Choice = Literal["a", "b", "both", "neither"]
+PickState = Literal["ready", "today", "stopped"]
+"""What the cycle last said about a language's pick rounds: made or not needed, the
+day's budget used up, or stopped for now (no key, the month's budget, no pool)."""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS raters (
@@ -87,6 +98,12 @@ CREATE TABLE IF NOT EXISTS picks (
     at TEXT NOT NULL,
     PRIMARY KEY (round, row, rater_id),
     FOREIGN KEY (round, row) REFERENCES items(round, row)
+);
+CREATE TABLE IF NOT EXISTS pick_requests (
+    language TEXT PRIMARY KEY,
+    asked_at TEXT,
+    state TEXT CHECK (state IN ('ready', 'today', 'stopped')),
+    state_at TEXT
 );
 """
 
@@ -411,6 +428,90 @@ class RaterStore:
                 "choice = excluded.choice, correction = excluded.correction, at = excluded.at",
                 (round_name, row, rater.id, choice, text, _now()),
             )
+
+    # --- keeping pick rounds ahead (0026) ---
+
+    def pick_rows_left(self, rater: Rater) -> int:
+        """Rows the rater hasn't answered in their language's open pick rounds."""
+        with self._read() as db:
+            (left,) = db.execute(
+                "SELECT COUNT(*) FROM items JOIN rounds ON rounds.name = items.round "
+                "WHERE rounds.language = ? AND rounds.purpose = ? AND rounds.closed_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM picks WHERE picks.round = items.round "
+                "AND picks.row = items.row AND picks.rater_id = ?)",
+                (rater.language, PICK, rater.id),
+            ).fetchone()
+        return int(left)
+
+    def ask_for_picks(self, language: str, now: datetime | None = None) -> bool:
+        """Whether to ask the cycle for the next pick round now, and note it if so.
+
+        Not within `ASK_EVERY` of the last ask, and not again on a UTC day when the
+        cycle said the day's budget was used up or rounds are stopped: the daily
+        pass takes those up.
+        """
+        now = now or datetime.now(UTC)
+        with self._write() as db:
+            found = db.execute(
+                "SELECT asked_at, state, state_at FROM pick_requests WHERE language = ?",
+                (language,),
+            ).fetchone()
+            if found is not None:
+                asked, state, state_at = found
+                if asked is not None and now - datetime.fromisoformat(asked) < ASK_EVERY:
+                    return False
+                if (
+                    state in ("today", "stopped")
+                    and state_at is not None
+                    and datetime.fromisoformat(state_at).date() == now.date()
+                ):
+                    return False
+            db.execute(
+                "INSERT INTO pick_requests (language, asked_at) VALUES (?, ?) "
+                "ON CONFLICT (language) DO UPDATE SET asked_at = excluded.asked_at",
+                (language, now.isoformat(timespec="seconds")),
+            )
+        return True
+
+    def set_pick_state(self, language: str, state: str, now: datetime | None = None) -> None:
+        """What the cycle found when it last looked at the language's pick rounds."""
+        if state not in get_args(PickState):
+            raise ValueError(f"unknown pick state {state}")
+        at = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO pick_requests (language, state, state_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (language) DO UPDATE SET "
+                "state = excluded.state, state_at = excluded.state_at",
+                (language, state, at),
+            )
+
+    def pick_wait(
+        self, language: str, now: datetime | None = None
+    ) -> Literal["preparing", "today"] | None:
+        """What a speaker with nothing to do is told: a round is being made, the day's
+        set is done, or neither."""
+        now = now or datetime.now(UTC)
+        with self._read() as db:
+            found = db.execute(
+                "SELECT asked_at, state, state_at FROM pick_requests WHERE language = ?",
+                (language,),
+            ).fetchone()
+            (picked,) = db.execute(
+                "SELECT COUNT(*) FROM rounds WHERE language = ? AND purpose = ?", (language, PICK)
+            ).fetchone()
+        if found is None or not picked:  # a language with no pick rounds yet isn't told to wait
+            return None
+        asked, state, state_at = found
+        said = datetime.fromisoformat(state_at) if state_at is not None else None
+        if state == "today" and said is not None and said.date() == now.date():
+            return "today"
+        if asked is not None:
+            asked_at = datetime.fromisoformat(asked)
+            answered = said is not None and said >= asked_at
+            if not answered and now - asked_at < ASK_EVERY:
+                return "preparing"
+        return None
 
     # --- results ---
 

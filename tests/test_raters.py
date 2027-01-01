@@ -196,6 +196,7 @@ class FakeApp:
     def __init__(self, store: RaterStore) -> None:
         self.store = store
         self.published: list[tuple[str, str, list[dict[str, Any]]]] = []
+        self.states: list[tuple[str, str]] = []
 
     def publish(self, name, language, purpose, rows, needed):
         self.published.append((name, language, rows))
@@ -214,7 +215,11 @@ class FakeApp:
         self.store.close_round(name)
 
     def overview(self):
-        return {"raters": self.store.raters(), "rounds": []}
+        return {"raters": self.store.raters(), "rounds": [vars(r) for r in self.store.progress()]}
+
+    def set_pick_state(self, language, state):
+        self.states.append((language, state))
+        self.store.set_pick_state(language, state)
 
 
 def two_live_versions(data: Path) -> None:

@@ -1105,7 +1105,7 @@ class TestSelfHosted:
 
         monkeypatch.setattr(hosted, "start_on_modal", start_on_modal)
         monkeypatch.setattr(hosted, "collect_from_modal", collect_from_modal)
-        monkeypatch.setattr(hosted, "worst_case_usd", lambda: 0.4)
+        monkeypatch.setattr(hosted, "worst_case_usd", lambda sentences=None: 0.4)
         monkeypatch.setattr(cli_module, "_together", FakeTogether)
         monkeypatch.delenv("OPENROUTER_API_KEY")
         return workspace
@@ -1171,7 +1171,7 @@ class TestSelfHosted:
         assert "Traceback" not in result.output
 
     def test_translate_refuses_a_model_the_budget_cannot_cover(self, hosted_workspace, monkeypatch):
-        monkeypatch.setattr(hosted, "worst_case_usd", lambda: 5.0)
+        monkeypatch.setattr(hosted, "worst_case_usd", lambda sentences=None: 5.0)
         result = self.translate(hosted_workspace)
         assert result.exit_code == 1
         assert "could cost up to $5.00" in result.output

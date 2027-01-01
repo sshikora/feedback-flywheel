@@ -9,8 +9,9 @@ stays on the container's own disk and is deleted once the importer has scrubbed
 it, so only scrubbed events reach the volume.
 
 Work that changes the data runs in one function that never has more than one
-container, so the daily run and an audit can't write at the same time. Status
-only reads.
+container, so the daily run, an audit and a pick round can't write at the same
+time: a call waits for the one before it. The rater app calls it for a pick round
+when a speaker is running out of rows (docs/decisions/0026). Status only reads.
 
 The keys come from three Modal secrets: `flywheel-cycle` (Together and the judge),
 `flywheel-reader` (an AWS key that may only scan the comparisons table) and
@@ -112,6 +113,12 @@ def _cycle(spend: bool) -> str:
         )
 
 
+def _picks(language: str) -> str:
+    """Collect and make pick rounds for one language, inside the day's pick budget."""
+    _migrate()
+    return _flywheel("picks", language, "--yes")
+
+
 def _audit(model: str, sheet: bytes, rater: str) -> str:
     _migrate()
     with tempfile.TemporaryDirectory() as scratch:
@@ -136,15 +143,25 @@ def _audit(model: str, sheet: bytes, rater: str) -> str:
     memory=2048,
 )
 def work(
-    task: str, spend: bool = False, model: str = "", sheet: bytes = b"", rater: str = ""
+    task: str,
+    spend: bool = False,
+    model: str = "",
+    sheet: bytes = b"",
+    rater: str = "",
+    language: str = "",
 ) -> str:
-    """Change the data: a pass of the cycle, or a scored audit. One at a time."""
+    """Change the data: a pass of the cycle, a scored audit, or one language's pick
+    rounds. One at a time."""
     volume.reload()
     try:
         if task == "cycle":
             return _cycle(spend)
         if task == "audit":
             return _audit(model, sheet, rater)
+        if task == "picks":
+            if not spend:
+                raise ValueError("a pick round is made only with spending allowed")
+            return _picks(language)
         raise ValueError(f"unknown task {task}")
     finally:
         volume.commit()

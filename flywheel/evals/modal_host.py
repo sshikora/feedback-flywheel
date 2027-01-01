@@ -27,6 +27,10 @@ L4_USD_PER_HOUR = 0.74  # from `modal billing rates` on 2026-12-10
 BILLED_OVER_TIMED = 1.45
 USD_PER_SECOND = L4_USD_PER_HOUR / 3600 * BILLED_OVER_TIMED
 TIMEOUT_SECONDS = 1800  # a run stops here, which caps one model at about $0.54
+# A pick round's 40 sentences take a few minutes with the model's start, so a small
+# batch gets its own, shorter limit: about $0.18 at most instead of $0.54.
+SMALL_BATCH = 100
+SMALL_TIMEOUT_SECONDS = 600
 FETCH_TIMEOUT_SECONDS = 3600
 MAX_MODEL_LEN = 8192
 # The weights take 16.7 GB of the L4's 22 GB. CUDA graphs ran out of memory while
@@ -94,9 +98,24 @@ def fetch(key: str, repo: str | None = None, url: str | None = None) -> bool:
     return True
 
 
+def timeout_for(prompts: int) -> int:
+    """The GPU call's limit for this many prompts, which caps what it can cost."""
+    return SMALL_TIMEOUT_SECONDS if prompts <= SMALL_BATCH else TIMEOUT_SECONDS
+
+
 @app.function(image=gpu_image, gpu=GPU, volumes={WEIGHTS: volume}, timeout=TIMEOUT_SECONDS)
 def generate(key: str, prompts: list[str]) -> tuple[list[Generation], float]:
     """Answer each prompt as a single user turn. Returns the answers and seconds spent."""
+    return _generate(key, prompts)
+
+
+@app.function(image=gpu_image, gpu=GPU, volumes={WEIGHTS: volume}, timeout=SMALL_TIMEOUT_SECONDS)
+def generate_small(key: str, prompts: list[str]) -> tuple[list[Generation], float]:
+    """The same, for a small batch, with the shorter limit."""
+    return _generate(key, prompts)
+
+
+def _generate(key: str, prompts: list[str]) -> tuple[list[Generation], float]:
     started = time.monotonic()
     from vllm import LLM, SamplingParams
 
@@ -129,5 +148,8 @@ def evaluate(
 ) -> tuple[list[Generation], float]:
     """Fetch the weights if needed, then answer every prompt. Runs on a small CPU container."""
     fetch.remote(key, repo=repo, url=url)
-    answers: tuple[list[Generation], float] = generate.remote(key, prompts)
+    small = timeout_for(len(prompts)) == SMALL_TIMEOUT_SECONDS
+    answers: tuple[list[Generation], float] = (generate_small if small else generate).remote(
+        key, prompts
+    )
     return answers

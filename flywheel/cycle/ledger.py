@@ -40,3 +40,15 @@ def spent_in_month(path: Path, now: datetime | None = None, language: str | None
         if (entry.at.year, entry.at.month) == (now.year, now.month)
         and (language is None or entry.language == language)
     )
+
+
+def spent_today(path: Path, language: str, kind: str, now: datetime | None = None) -> float:
+    """Spending of one kind on one language since midnight UTC."""
+    now = now or datetime.now(UTC)
+    if not path.exists():
+        return 0.0
+    return sum(
+        entry.usd
+        for entry in read_jsonl(path, Spend)
+        if entry.at.date() == now.date() and entry.language == language and entry.kind == kind
+    )

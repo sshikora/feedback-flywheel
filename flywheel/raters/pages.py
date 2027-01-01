@@ -121,8 +121,9 @@ def terms(token: str, rater_id: str, language: str) -> str:
         "published as totals and averages, never with your name.</li>"
         f"<li>Your name and email aren't asked for or kept. Here you are {escape(rater_id)}. "
         "Anyone with your link can score as you, so keep it to yourself.</li>"
-        "<li>You can stop at any time. Ask the person who invited you if you'd like your scores "
-        "removed.</li>"
+        "<li>You can stop at any time. Ask the person who invited you if you'd like your work "
+        "deleted. It's then left out of future training, but models already trained on it "
+        "keep what they learned.</li>"
         "</ul>"
         f"<details open><summary>How to score</summary>{guide(language)}</details>"
         f"<details><summary>How to pick</summary>{pick_guide(language)}</details>"
@@ -192,7 +193,7 @@ def pick(token: str, item: Task, language: str) -> str:
 def done() -> str:
     return page(
         "All done",
-        "<h1>All done, thank you</h1><p>There is nothing left to score right now. "
+        "<h1>All done, thank you</h1><p>There is nothing left to do right now. "
         "Keep this link: when a new round opens, it will be here.</p>",
     )
 

@@ -118,6 +118,7 @@ def test_the_new_terms_say_picks_train_and_raters_accept_them_again(store):
     page = web.get(f"/r/{token}").text
     assert "Before you start" in page
     assert "train new versions of the model" in page and "How to pick" in page
+    assert "keep what they learned" in page
 
 
 # --- the pages ---
@@ -136,7 +137,7 @@ def test_a_speaker_picks_and_corrects_through_the_page(store):
     web.post(f"/r/{token}/pick/picks-ceb-1/p0", data={"choice": "b", "correction": "B, fixed."})
     web.post(f"/r/{token}/pick/picks-ceb-1/pc", data={"choice": "a"})
     done = web.get(f"/r/{token}").text
-    assert "All done" in done
+    assert "All done" in done and "nothing left to do" in done
     assert [(p.row, p.choice, p.correction) for p in store.collect("picks-ceb-1").picks] == [
         ("p0", "b", "B, fixed."),
         ("pc", "a", None),

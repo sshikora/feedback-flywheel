@@ -9,5 +9,6 @@ monthly_usd = 25.0           # this language's cap, inside the shared budget in 
 min_judge_win_rate = 0.55
 human_check = true           # a speaker checks each version before release, until the
                              # language's judge is shown to agree with its speakers
-# training_from: when the app's privacy page began covering this language. Without it,
-# none of its votes may train.
+# training_from: when this language's votes may start to train. Leave it out, and they
+# may from an hour after its first version goes live: the app's privacy page promises
+# every language but Cebuano that no vote from before its own model answered trains.

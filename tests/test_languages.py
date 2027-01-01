@@ -334,3 +334,39 @@ def test_a_language_waits_at_its_own_cap_while_the_shared_budget_has_room(tmp_pa
     state = advance(tmp_path / "state.json", capped, run_settings)
     assert "of this language's $12.00 spent" in state.log[-1]
     assert "estimate" not in world.calls
+
+
+def test_a_language_without_its_own_cutoff_trains_from_an_hour_after_it_went_live(
+    tmp_path, two_languages, monkeypatch
+):
+    from datetime import timedelta
+
+    data = tmp_path / "data"
+    assert "tst" not in cli._training_from(data)  # nothing registered yet
+
+    registry = Registry(data / "registry" / "registry.sqlite")
+    registry.register(model("tst-1", "tst"))
+    registry.close()
+    assert "tst" not in cli._training_from(data)  # a candidate isn't live
+
+    registry = Registry(data / "registry" / "registry.sqlite")
+    registry.transition("tst-1", "challenger", "passed the gate", {})
+    live(registry, model("ceb-1", "ceb"))
+    went_live = registry.history("tst-1")[-1].at
+    registry.close()
+    found = cli._training_from(data)
+    assert found["ceb"] == datetime(2026, 12, 25, 7, 3, tzinfo=UTC)  # its own, as written
+    assert found["tst"] == max(went_live + timedelta(hours=1), cli.PRIVACY_COVERS_EVERY_LANGUAGE)
+    assert found["tst"] >= went_live + timedelta(hours=1)
+
+    # Never before the privacy page covered every language.
+    later = went_live + timedelta(days=30)
+    monkeypatch.setattr(cli, "PRIVACY_COVERS_EVERY_LANGUAGE", later)
+    assert cli._training_from(data)["tst"] == later
+
+    # A later version going live doesn't move the cutoff.
+    registry = Registry(data / "registry" / "registry.sqlite")
+    live(registry, model("tst-2", "tst"))
+    registry.close()
+    monkeypatch.setattr(cli, "PRIVACY_COVERS_EVERY_LANGUAGE", datetime(2027, 1, 1, tzinfo=UTC))
+    assert cli._training_from(data)["tst"] == went_live + timedelta(hours=1)

@@ -319,7 +319,7 @@ def test_language_add_shows_the_cost_and_writes_only_with_yes(language_dir):
         "tst_Latn",
         "en",
     )
-    assert found.settings.training_from is None  # no vote trains until the privacy page says so
+    assert found.settings.training_from is None  # votes train only from after it goes live
     assert "already exists" in add("--yes").output
 
 

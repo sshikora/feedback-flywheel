@@ -1,6 +1,6 @@
 # 0025: Many languages, limited only by native speakers
 
-**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 3 are built, and step 4's pipeline side; the app's side is in review. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
+**Status:** Accepted, 2026-12-27, with the defaults below for the open questions. Steps 1 to 4 are built and live. Seth set the goal: adding a language should be limited by finding native speakers, not by the software, process, architecture, workflow or tooling. This record turns that into a design and an order of work.
 
 **Context.** Everything so far was built for one pair, English to Cebuano. A review of what a second language would take today found three kinds of coupling.
 
@@ -146,7 +146,7 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
 - **Left for later steps:** repeated items to measure each rater's consistency, and picks and corrections (step 5). The teacher check became a round in step 3.
 
 **Step 3, as built.**
-- **One command.** `flywheel language add <code> --name <Name> --flores <code>` checks that FLORES-200 has the language, shows what onboarding may spend, and with `--yes` writes `configs/languages/<code>.toml` with the status `onboarding`. Merging that file and running `flywheel remote deploy` is the yes to the spending. The file has no `training_from`, so none of the language's votes can train until the app's privacy page covers it.
+- **One command.** `flywheel language add <code> --name <Name> --flores <code>` checks that FLORES-200 has the language, shows what onboarding may spend, and with `--yes` writes `configs/languages/<code>.toml` with the status `onboarding`. Merging that file and running `flywheel remote deploy` is the yes to the spending. The file has no `training_from`: its votes may train only from an hour after its first version goes live (step 4).
 - **The daily job carries it forward.** Each pass runs the live languages, then moves each onboarding language as far as it can. Its state is in `cycle/<code>/onboarding.json` on the volume. `flywheel status` shows its stage and log.
   1. **checks:** stores FLORES dev and devtest for the language, finds the shared English text, and writes the baseline's eval config once, so its sentences are fixed before anything is translated.
   2. **baseline:** the base model and the app's three models on FLORES devtest, and the judge on the base against each, in both orders. It sets aside $3. At Opus 5.5's batch price, Cebuano's six-model baseline puts this one at about $2: $0.54 for translation and about $1.50 for the judge. Under 5 chrF++ of headroom, the language stops with the numbers.
@@ -179,6 +179,12 @@ After step 4, a second language needs only a speaker. Step 5 can run alongside s
   - The check goes to the rater app as round 2, `gate-<run>`: the same 50 sentences, rule and blinding as an audit. The gate is applied again once a speaker has finished it.
   - After the first version, a language whose judge agreed with its speakers in round 1 goes live on the automated checks and is audited after, as Cebuano is. A language whose judge didn't agree keeps the check before release for every version. A language with no round 1, like Cebuano, keeps its own setting.
   - A version checked before release has no audit after it.
+- **The app's side.**
+  - The app reads the list from `HOUSE_MODEL_LANGUAGES_URL`, a plain repository variable, and asks for each pair's model by name. It has done so since 2027-01-01 (app PRs #47 and #51).
+  - New answers are labeled "AI Translate" in every language, not "AI Translate <Language>". One label needs no app change per language. Stored comparisons keep "AI Translate Cebuano".
+  - Once two languages are live, each gets 35 of the site-wide 50 a day.
+  - The privacy page was rewritten once, with no list of languages, and deployed at 17:39:47 UTC on 2027-01-01. Cebuano's cutoff stays 25 December 2026. Any other language's is "before its own model first answered in comparisons".
+- **Votes train from after a language goes live, with no hand step.** A language whose file sets no `training_from` may train on votes from an hour after its first version went live, from the registry's history, and never before the privacy page's deploy. The hour covers the app's 10-minute refresh of the list. The daily scan also reads votes for onboarding languages, since one whose first version is live gets them.
 - **A bug found on the way.** The cycle's run names carry the base model's version, like `qwen3.5-9b-sft-cycle-1`, and eval config names didn't allow the dot. Cebuano's next cycle run would have failed when its evaluation started. Eval names now follow the same rule as run names.
 - **Tested.** A test now takes a test language from `language add` to live with no hand step: round 1, its first version trained on fake Together, evaluated, gated, round 2 scored by a speaker in a real rater store, and served by the shared endpoint. Then the next pass waits for votes. Other tests cover the serving shapes, the published list, the rule for the check before release, a rollback in a second language redeploying both languages, and the run names. A guard in the tests now fails any test that would deploy to Modal or call Together.
 

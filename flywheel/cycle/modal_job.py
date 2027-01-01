@@ -88,7 +88,9 @@ def _scan(path: Path) -> None:
     from flywheel import languages
     from flywheel.cycle.scan import scan_votes, write_scan
 
-    targets = [language.code for language in languages.load().targets("live")]
+    # Onboarding languages too: one whose first version is live gets votes, and the
+    # importer clears only those cast after its cutoff.
+    targets = [language.code for language in languages.load().targets("live", "onboarding")]
     client = boto3.client("dynamodb", region_name=os.environ["AWS_REGION"])
     items = scan_votes(client, os.environ["COMPARISONS_TABLE"], targets)
     write_scan(path, items)

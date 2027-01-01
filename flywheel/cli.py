@@ -7,7 +7,7 @@ import statistics
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -102,24 +102,60 @@ def ingest_comparisons(
         datetime | None,
         typer.Option(
             help="One time, in UTC, for every language in the export, in place of each "
-            "language's own `training_from` in configs/languages. Only votes from then on "
-            "may train. A language with neither has none cleared."
+            "language's `training_from`: its own in configs/languages, or for a language "
+            "added with `language add`, an hour after its first version went live. Only "
+            "votes from then on may train. A language with neither has none cleared."
         ),
     ] = None,
 ) -> None:
     """Import an export of the translation app's comparisons table."""
     if training_from is not None and training_from.tzinfo is None:
         training_from = training_from.replace(tzinfo=UTC)
-    _import_comparisons(path, data_dir, training_from or _training_from())
+    _import_comparisons(path, data_dir, training_from or _training_from(data_dir))
 
 
-def _training_from() -> dict[str, datetime]:
-    """When each target language's votes may start to train, from configs/languages."""
-    return {
+# When the app's privacy page began covering every language with a house model:
+# the deploy of ai-translation-app PR #51 finished at 17:39:47 UTC (docs/decisions/0025).
+PRIVACY_COVERS_EVERY_LANGUAGE = datetime(2027, 1, 1, 17, 40, tzinfo=UTC)
+# The page promises no vote trains from before a language's model first answered in
+# comparisons. The app rereads the list of live languages every 10 minutes, so votes
+# count from an hour after the first version went live.
+AFTER_FIRST_LIVE = timedelta(hours=1)
+
+
+def _training_from(data_dir: Path | None = None) -> dict[str, datetime]:
+    """When each target language's votes may start to train.
+
+    A language's own `training_from` in configs/languages holds as written, as
+    Cebuano's does. A language without one may train on votes from an hour after its
+    first version went live, and never before the privacy page covered every language.
+    Before any version of it is live, none of its votes may train.
+    """
+    found = {
         language.code: language.settings.training_from
         for language in languages.load().targets()
         if language.settings.training_from
     }
+    if data_dir is None or not (data_dir / "registry" / "registry.sqlite").exists():
+        return found
+    registry = _registry(data_dir)
+    try:
+        first_live: dict[str, datetime] = {}
+        for change in registry.history():
+            if change.to_status not in LIVE_STATUSES:
+                continue
+            code = registry.get(change.model_id).language
+            if code not in first_live or change.at < first_live[code]:
+                first_live[code] = change.at
+    finally:
+        registry.close()
+    for language in languages.load().targets():
+        if language.code in found or language.code not in first_live:
+            continue
+        found[language.code] = max(
+            first_live[language.code] + AFTER_FIRST_LIVE, PRIVACY_COVERS_EVERY_LANGUAGE
+        )
+    return found
 
 
 def _import_comparisons(path: Path, data_dir: Path, training_from: Any) -> None:
@@ -2077,7 +2113,7 @@ def cycle(
         if refreshed:
             return
         if comparisons_export is not None:
-            _import_comparisons(comparisons_export, data_dir, _training_from())
+            _import_comparisons(comparisons_export, data_dir, _training_from(data_dir))
         curate(data_dir, None)
         refreshed.append(True)
 
@@ -2225,9 +2261,9 @@ name = "{name}"
 flores = "{flores}"
 status = "onboarding"
 
-# [cycle]
-# training_from: set this when the app's privacy page covers {name}. Until then none of
-# its votes may train.
+# Its votes may train from an hour after its first version goes live, when the app
+# starts showing that model; the app's privacy page covers every language with one.
+# Set [cycle] training_from only to start later than that.
 """
 
 

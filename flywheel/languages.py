@@ -32,8 +32,9 @@ class _Strict(BaseModel):
 class CycleSettings(_Strict):
     training_from: datetime | None = Field(
         default=None,
-        description="When the app's privacy page began covering this language. "
-        "Votes from then on may train; without it, none may.",
+        description="When this language's votes may start to train. Without it, they may "
+        "from an hour after its first version went live, the cutoff the app's privacy page "
+        "gives every language but Cebuano.",
     )
     min_new_votes: int = Field(ge=1)
     monthly_usd: float = Field(gt=0, description="This language's cap inside the budget.")

@@ -95,6 +95,10 @@ class EventContext(Record):
     your_model: str | None = Field(default=None, description="The rater's usual model, if any.")
     model_set: str | None = Field(default=None, description="Which candidate set was offered.")
     ui_version: str | None = None
+    rater_id: str | None = Field(
+        default=None,
+        description="The rater app's pseudonymous id, on rater app events only. Votes have none.",
+    )
 
 
 class Consent(Record):

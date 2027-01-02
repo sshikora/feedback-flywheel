@@ -33,6 +33,7 @@ from typing import Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from flywheel.evals.rating import GOOD_CHECK_MIN, WRONG_CHECK_MAX
+from flywheel.raters.report import LanguageReport
 
 # Raise this when the terms change, so every rater accepts the new ones.
 # 2: picks and corrections train the model (docs/decisions/0025, step 5).
@@ -98,6 +99,11 @@ CREATE TABLE IF NOT EXISTS picks (
     at TEXT NOT NULL,
     PRIMARY KEY (round, row, rater_id),
     FOREIGN KEY (round, row) REFERENCES items(round, row)
+);
+CREATE TABLE IF NOT EXISTS reports (
+    language TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pick_requests (
     language TEXT PRIMARY KEY,
@@ -182,6 +188,15 @@ class Collected:
     scores: list[Score]
     finished: list[str]
     picks: list[Pick] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Activity:
+    """A rater's answers: since midnight UTC, in all, and when they last answered."""
+
+    today: int
+    total: int
+    last: str | None
 
 
 @dataclass(frozen=True)
@@ -512,6 +527,42 @@ class RaterStore:
             if not answered and now - asked_at < ASK_EVERY:
                 return "preparing"
         return None
+
+    # --- progress (0026 step 2) ---
+
+    def activity(self, now: datetime | None = None) -> dict[str, Activity]:
+        """Every rater's answers, scores and picks together, hidden checks included."""
+        midnight = (now or datetime.now(UTC)).replace(hour=0, minute=0, second=0, microsecond=0)
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT raters.id, COUNT(a.at), SUM(a.at >= ?), MAX(a.at) FROM raters "
+                "LEFT JOIN (SELECT rater_id, at FROM scores UNION ALL "
+                "SELECT rater_id, at FROM picks) AS a ON a.rater_id = raters.id "
+                "GROUP BY raters.id ORDER BY raters.id",
+                (midnight.isoformat(timespec="seconds"),),
+            ).fetchall()
+        return {r[0]: Activity(today=int(r[2] or 0), total=int(r[1]), last=r[3]) for r in rows}
+
+    def save_report(self, report: LanguageReport) -> None:
+        """Keep the cycle's newest report for a language."""
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO reports (language, body, at) VALUES (?, ?, ?) "
+                "ON CONFLICT (language) DO UPDATE SET body = excluded.body, at = excluded.at",
+                (report.language, report.model_dump_json(), report.at.isoformat()),
+            )
+
+    def report(self, language: str) -> LanguageReport | None:
+        with self._read() as db:
+            found = db.execute(
+                "SELECT body FROM reports WHERE language = ?", (language,)
+            ).fetchone()
+        return LanguageReport.model_validate_json(found[0]) if found else None
+
+    def reports(self) -> list[LanguageReport]:
+        with self._read() as db:
+            rows = db.execute("SELECT body FROM reports ORDER BY language").fetchall()
+        return [LanguageReport.model_validate_json(body) for (body,) in rows]
 
     # --- results ---
 

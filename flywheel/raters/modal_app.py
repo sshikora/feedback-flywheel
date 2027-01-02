@@ -127,8 +127,16 @@ class Raters:
         self.store.set_pick_state(language, state)
 
     @modal.method()
+    def report(self, body: dict[str, Any]) -> None:
+        from flywheel.raters.report import LanguageReport
+
+        self.store.save_report(LanguageReport.model_validate(body))
+
+    @modal.method()
     def overview(self) -> dict[str, Any]:
         return {
             "raters": self.store.raters(),
             "rounds": [vars(r) for r in self.store.progress()],
+            "activity": {rater: vars(a) for rater, a in self.store.activity().items()},
+            "reports": [r.model_dump(mode="json") for r in self.store.reports()],
         }

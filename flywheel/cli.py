@@ -5,6 +5,7 @@ import json
 import os
 import statistics
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from flywheel.ingest import comparisons, flores, jsonl, opus, sources, teacher
 from flywheel.promote import gate
 from flywheel.raters import client as rater_client
 from flywheel.raters import picks
+from flywheel.raters import report as rater_report
 from flywheel.registry.card import render_card as render_model_card
 from flywheel.registry.store import NeedsMigration, Registry
 from flywheel.schema import (
@@ -1990,6 +1992,113 @@ def _picks_step(each: LanguagePlan, data_dir: Path, spend: bool) -> list[str]:
     )
 
 
+IDLE_SPEAKER_DAYS = 7  # the log notes a speaker with work waiting who is away this long
+
+
+def _snapshot_events(data_dir: Path, digest: str | None) -> set[str]:
+    """The events a snapshot's examples came from."""
+    if digest is None:
+        return set()
+    for path in sorted((data_dir / "datasets").glob(f"*-{digest[:12]}/examples.jsonl")):
+        with path.open(encoding="utf-8") as lines:
+            return {str(json.loads(line)["event_id"]) for line in lines if line.strip()}
+    return set()
+
+
+def _progress_report(each: LanguagePlan, data_dir: Path) -> "rater_report.LanguageReport":
+    """Where the language stands, for the rater app (0026 step 2).
+
+    A version's rows are the speaker's picks and translations its training examples
+    came from, counted once each, so several DPO pairs from one pick count as one.
+    """
+    from flywheel.cycle import ledger
+    from flywheel.cycle.run import CycleState
+    from flywheel.schema.registry import LIVE
+
+    code = each.code
+    speakers: dict[str, str] = {}  # event id to speaker
+    for path in sorted(layout.events_dir(data_dir, code).glob("picks-*.jsonl")):
+        for event in read_jsonl(path, FeedbackEvent):
+            if event.context.rater_id:
+                speakers[event.id] = event.context.rater_id
+
+    def by_speaker(events: set[str]) -> dict[str, int]:
+        return dict(Counter(speakers[e] for e in events if e in speakers))
+
+    versions: list[rater_report.Version] = []
+    registry = _registry(data_dir)
+    try:
+        spans = []
+        for model in registry.models(language=code):
+            live_from = live_until = None
+            for change in registry.history(model.id):
+                if live_from is None and change.to_status in LIVE:
+                    live_from = change.at
+                elif live_from is not None and live_until is None and change.to_status not in LIVE:
+                    live_until = change.at
+            if live_from is not None:
+                spans.append((live_from, live_until, model))
+    finally:
+        registry.close()
+    trained: set[str] = set()
+    for number, (live_from, live_until, model) in enumerate(sorted(spans, key=lambda x: x[0]), 1):
+        used = _snapshot_events(data_dir, model.dataset_hash)
+        if live_until is None:
+            trained = used
+        versions.append(
+            rater_report.Version(
+                number=number,
+                model=model.id,
+                live_from=live_from,
+                live_until=live_until,
+                rows=by_speaker(used),
+            )
+        )
+    state = CycleState.load(layout.state_path(data_dir, code))
+    ledger_path = layout.ledger_path(data_dir)
+    return rater_report.LanguageReport(
+        language=code,
+        at=datetime.now(UTC),
+        stage=state.stage,
+        counted=state.counted,
+        needed=each.min_new_votes,
+        spent_month_usd=ledger.spent_in_month(ledger_path, language=code),
+        cap_usd=each.monthly_usd,
+        shared_left_usd=each.config.budget.monthly_usd - ledger.spent_in_month(ledger_path),
+        versions=versions,
+        waiting=by_speaker(_snapshot_events(data_dir, state.counted_in) - trained),
+    )
+
+
+def _report_progress(each: LanguagePlan, data_dir: Path, now: datetime | None = None) -> None:
+    """Send the language's report to the rater app, and note any speaker who has
+    work waiting and has been away a week. A failure here never stops a pass."""
+    app = _rater_app()
+    if app is None:
+        return
+    try:
+        app.report(_progress_report(each, data_dir).model_dump(mode="json"))
+        overview = app.overview()
+    except Exception as err:
+        _note_picks(each, [f"couldn't send progress to the rater app: {err}"], data_dir)
+        return
+    now = now or datetime.now(UTC)
+    waiting: Counter[str] = Counter()
+    for found in overview["rounds"]:
+        if found["language"] == each.code and not found["closed"]:
+            for rater_id, language, accepted, active in overview["raters"]:
+                if language == each.code and accepted and active:
+                    waiting[rater_id] += found["rows"] - found["by_rater"].get(rater_id, 0)
+    away = []
+    for rater_id, rows in sorted(waiting.items()):
+        last = overview.get("activity", {}).get(rater_id, {}).get("last")
+        since = datetime.fromisoformat(last) if last else None
+        if rows and (since is None or now - since >= timedelta(days=IDLE_SPEAKER_DAYS)):
+            when = f"since {since:%Y-%m-%d}" if since else "yet"
+            away.append(f"{rater_id} has {rows} rows waiting and hasn't answered {when}")
+    _note_picks(each, away, data_dir)
+
+
 def _carried_live(lang: languages.Language, data_dir: Path) -> bool:
     """Whether the cycle carries a language as live: its status is live, or its
     onboarding reached a live version."""
@@ -2346,6 +2455,8 @@ def cycle(
             typer.echo(f"{each.code}: {message}")
         typer.echo(f"{each.code}: stage {state.stage}" + (f" ({state.run})" if state.run else ""))
         _note_picks(each, _picks_step(each, data_dir, yes), data_dir)
+        if yes:  # a pass without spending leaves the app as it was
+            _report_progress(each, data_dir)
     for lang in joining:
         joined = onboarding.Settings(
             rules=settings.onboarding,
@@ -2387,6 +2498,8 @@ def picks_now(
         return
     each = plan(settings, lang.code)
     _note_picks(each, _picks_step(each, data_dir, yes), data_dir)
+    if yes:
+        _report_progress(each, data_dir)
 
 
 @app.command()
@@ -2756,9 +2869,35 @@ def raters_status() -> None:
         typer.echo("no raters yet; invite one with `flywheel raters invite <code>`")
     if not overview["rounds"]:
         typer.echo("no rounds yet")
+    activity = overview.get("activity", {})
     for rater_id, language, accepted, active in overview["raters"]:
         state = ("active" if active else "off") + ("" if accepted else ", terms not accepted yet")
+        done = activity.get(rater_id)
+        if done:
+            last = f", last {done['last'][:16].replace('T', ' ')} UTC" if done["last"] else ""
+            state += f"; {done['today']} today, {done['total']} in all{last}"
         typer.echo(f"{rater_id} ({language}): {state}")
+    for found in overview.get("reports", []):
+        report = rater_report.LanguageReport.model_validate(found)
+        live = report.live()
+        toward = (
+            f"{report.counted} of {report.needed} toward the next run"
+            if report.counted is not None
+            else "not counted yet"
+        )
+        typer.echo(
+            f"{report.language}: {report.stage}, {toward}, "
+            f"${report.spent_month_usd:.2f} of ${report.cap_usd:.2f} this month, "
+            f"live: {f'version {live.number} ({live.model})' if live else 'none'} "
+            f"(as of {report.at:%Y-%m-%d %H:%M} UTC)"
+        )
+        for version in report.versions:
+            if version.rows:
+                rows = ", ".join(f"{r} {n}" for r, n in sorted(version.rows.items()))
+                typer.echo(f"  version {version.number} learned from: {rows}")
+        if report.waiting:
+            rows = ", ".join(f"{r} {n}" for r, n in sorted(report.waiting.items()))
+            typer.echo(f"  waiting for the next version: {rows}")
     for found in overview["rounds"]:
         status = "closed" if found["closed"] else "open"
         typer.echo(f"{found['name']} ({found['language']}, {found['purpose']}, {status})")

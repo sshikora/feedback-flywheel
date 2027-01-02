@@ -215,7 +215,17 @@ class FakeApp:
         self.store.close_round(name)
 
     def overview(self):
-        return {"raters": self.store.raters(), "rounds": [vars(r) for r in self.store.progress()]}
+        return {
+            "raters": self.store.raters(),
+            "rounds": [vars(r) for r in self.store.progress()],
+            "activity": {rater: vars(a) for rater, a in self.store.activity().items()},
+            "reports": [r.model_dump(mode="json") for r in self.store.reports()],
+        }
+
+    def report(self, body):
+        from flywheel.raters.report import LanguageReport
+
+        self.store.save_report(LanguageReport.model_validate(body))
 
     def set_pick_state(self, language, state):
         self.states.append((language, state))

@@ -33,6 +33,10 @@ class CycleState(BaseModel):
     dataset: str | None = None
     against: str | None = None
     started_at: datetime | None = None
+    counted: int | None = None
+    """The last count toward the trigger: new votes and picks cleared for training."""
+    counted_in: str | None = None
+    """The snapshot that count came from."""
     log: list[str] = []
 
     @classmethod
@@ -164,6 +168,7 @@ def _start_run(
     """Start a run if there is enough new to learn from and money to do it."""
     dataset = steps.refresh_data()
     new = steps.new_votes(dataset)
+    state.counted, state.counted_in = new, dataset
     if new < settings.min_new_votes:
         say(
             f"{new} new votes and picks cleared for training, {settings.min_new_votes} needed; "

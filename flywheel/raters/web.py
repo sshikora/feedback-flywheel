@@ -63,10 +63,27 @@ def rater_app(
             background.add_task(ask_for_picks, rater.language)
         item = store.next_task(rater)
         if item is not None:
-            return html(pages.task(token, item, language))
+            return html(pages.task(token, item, language, store.activity().get(rater.id)))
         wait = store.pick_wait(rater.language)
+        if wait == "preparing":
+            return html(pages.preparing(token))
+        return html(pages.today(token) if wait == "today" else pages.done(token))
+
+    @app.get("/r/{token}/work")
+    def work(token: str) -> Response:
+        rater = store.rater(token)
+        if rater is None:
+            return html(pages.unknown(), 404)
+        if not rater.accepted_terms:
+            return RedirectResponse(f"/r/{token}", status_code=303)
         return html(
-            pages.preparing() if wait == "preparing" else pages.today() if wait else pages.done()
+            pages.work(
+                token,
+                rater.id,
+                language_name(rater.language),
+                store.activity().get(rater.id),
+                store.report(rater.language),
+            )
         )
 
     @app.post("/r/{token}/terms")
@@ -115,6 +132,6 @@ def admin_app(store: RaterStore) -> FastAPI:
 
     @app.get("/")
     def rounds() -> HTMLResponse:
-        return HTMLResponse(pages.admin(store.progress()))
+        return HTMLResponse(pages.admin(store.progress(), store.reports()))
 
     return app

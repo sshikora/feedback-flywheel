@@ -4,9 +4,11 @@ Every value from the store is escaped. The guide repeats docs/rating-guide.md
 with the language's name.
 """
 
+from datetime import datetime
 from html import escape
 
-from flywheel.raters.store import MAX_CORRECTION_CHARS, RoundProgress, Task
+from flywheel.raters.report import LanguageReport
+from flywheel.raters.store import MAX_CORRECTION_CHARS, Activity, RoundProgress, Task
 
 _STYLE = """
 body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 1rem;
@@ -29,6 +31,7 @@ details { margin: 1rem 0; }
 textarea { font: inherit; width: 100%; box-sizing: border-box; min-height: 5rem;
            padding: .5rem; border: 1px solid #ddd; border-radius: 6px; }
 .hint { color: #555; font-size: .9rem; margin: .25rem 0; }
+a { color: #1f5f99; }
 """
 
 CHOICES = [
@@ -144,13 +147,25 @@ def _scale(name: str, labels: list[str]) -> str:
     return f"<div class='scale'>{options}</div>"
 
 
-def task(token: str, item: Task, language: str) -> str:
+def _progress(token: str, item: Task, activity: Activity | None) -> str:
+    """Where the speaker is in this set, and today and in all, with a link to their work."""
+    parts = [f"{item.done + 1} of {item.total} in this set"]
+    if activity is not None:
+        parts += [f"{activity.today} today", f"{activity.total} in all"]
+    parts.append(_work_link(token))
+    return f"<p class='progress'>{' · '.join(parts)}</p>"
+
+
+def _work_link(token: str) -> str:
+    return f"<a href='/r/{escape(token)}/work'>Your work</a>"
+
+
+def task(token: str, item: Task, language: str, activity: Activity | None = None) -> str:
     if item.alternative is not None:
-        return pick(token, item, language)
+        return pick(token, item, language, activity)
     action = f"/r/{escape(token)}/score/{escape(item.round)}/{escape(item.row)}"
     body = (
-        f"<p class='progress'>{item.done + 1} of {item.total}</p>"
-        "<div class='label'>English</div>"
+        _progress(token, item, activity) + "<div class='label'>English</div>"
         f"<div class='text' lang='en'>{escape(item.source)}</div>"
         f"<div class='label'>{escape(language)}</div>"
         f"<div class='text'>{escape(item.translation)}</div>"
@@ -165,7 +180,7 @@ def task(token: str, item: Task, language: str) -> str:
     return page(f"{item.done + 1} of {item.total}", body)
 
 
-def pick(token: str, item: Task, language: str) -> str:
+def pick(token: str, item: Task, language: str, activity: Activity | None = None) -> str:
     assert item.alternative is not None
     action = f"/r/{escape(token)}/pick/{escape(item.round)}/{escape(item.row)}"
     options = "".join(
@@ -173,8 +188,7 @@ def pick(token: str, item: Task, language: str) -> str:
         for value, text in CHOICES
     )
     body = (
-        f"<p class='progress'>{item.done + 1} of {item.total}</p>"
-        "<div class='label'>English</div>"
+        _progress(token, item, activity) + "<div class='label'>English</div>"
         f"<div class='text' lang='en'>{escape(item.source)}</div>"
         f"<div class='label'>A</div><div class='text'>{escape(item.translation)}</div>"
         f"<div class='label'>B</div><div class='text'>{escape(item.alternative)}</div>"
@@ -195,32 +209,96 @@ def pick(token: str, item: Task, language: str) -> str:
 PREPARING_REFRESH_SECONDS = 60
 
 
-def preparing() -> str:
+def _footer(token: str | None) -> str:
+    return f"<p class='progress'>{_work_link(token)}</p>" if token else ""
+
+
+def preparing(token: str | None = None) -> str:
     """While the next pick round is being made."""
     return page(
         "Next set coming",
         "<h1>The next set is being prepared</h1><p>Thank you for everything so far. "
         "New sentences are being translated for you, which usually takes a few minutes. "
-        "This page checks again every minute, so you can leave it open.</p>",
+        "This page checks again every minute, so you can leave it open.</p>" + _footer(token),
         refresh=PREPARING_REFRESH_SECONDS,
     )
 
 
-def today() -> str:
+def today(token: str | None = None) -> str:
     """When the day's pick rounds are used up."""
     return page(
         "Done for today",
         "<h1>Today's set is done, thank you</h1><p>That's everything for today. "
-        "More will be here tomorrow: keep this link and come back any time.</p>",
+        "More will be here tomorrow: keep this link and come back any time.</p>" + _footer(token),
     )
 
 
-def done() -> str:
+def done(token: str | None = None) -> str:
     return page(
         "All done",
         "<h1>All done, thank you</h1><p>There is nothing left to do right now. "
-        "Keep this link: when a new round opens, it will be here.</p>",
+        "Keep this link: when a new round opens, it will be here.</p>" + _footer(token),
     )
+
+
+def _day(at: datetime) -> str:
+    return f"{at.day} {at:%B %Y}"
+
+
+def work(
+    token: str,
+    rater_id: str,
+    language: str,
+    activity: Activity | None,
+    report: LanguageReport | None,
+) -> str:
+    """A speaker's own progress, and which versions of the model learned from it.
+
+    Only this speaker's numbers and the language's totals: never a model's id, and
+    never how they did on the hidden checks.
+    """
+    today_count = activity.today if activity else 0
+    total = activity.total if activity else 0
+    body = (
+        "<h1>Your work</h1>"
+        f"<p>You are {escape(rater_id)}. You've answered {today_count} today and {total} in all. "
+        "Thank you.</p><h2>In the model</h2>"
+    )
+    if report is None:
+        body += "<p>This part fills in after the next daily update.</p>"
+    else:
+        mine = [v for v in report.versions if v.rows.get(rater_id)]
+        if mine:
+            items = ""
+            for version in mine:
+                when = (
+                    f"live from {_day(version.live_from)} to {_day(version.live_until)}"
+                    if version.live_until
+                    else f"live since {_day(version.live_from)}"
+                )
+                items += (
+                    f"<li>Version {version.number} of AI Translate {escape(language)}, {when}: "
+                    f"learned from {version.rows[rater_id]} of your picks and translations.</li>"
+                )
+            body += f"<ul>{items}</ul>"
+        else:
+            body += "<p>No live version has learned from your picks and translations yet.</p>"
+        waiting = report.waiting.get(rater_id, 0)
+        if waiting:
+            body += f"<p>{waiting} more of them are ready for the next version.</p>"
+        if report.stage == "idle" and report.counted is not None:
+            body += (
+                f"<p>The next version starts training when {report.needed} new picks and votes "
+                f"are in. So far: {report.counted}.</p>"
+            )
+        elif report.stage != "idle":
+            body += "<p>A new version is being trained and tested now.</p>"
+        body += (
+            "<p class='hint'>Scores test the model and never train it, so only picks and "
+            f"translations count here. Updated {report.at:%d %B %Y, %H:%M} UTC.</p>"
+        )
+    body += f"<p><a href='/r/{escape(token)}'>Back to your work</a></p>"
+    return page("Your work", body)
 
 
 def unknown() -> str:
@@ -231,7 +309,7 @@ def unknown() -> str:
     )
 
 
-def admin(rounds: list[RoundProgress]) -> str:
+def admin(rounds: list[RoundProgress], reports: list[LanguageReport] | None = None) -> str:
     def rate(value: float | None) -> str:
         return "no checks yet" if value is None else f"{value:.0%}"
 
@@ -251,7 +329,28 @@ def admin(rounds: list[RoundProgress]) -> str:
         for r in rounds
     )
     body = (
-        "<h1>Rating rounds</h1><table><tr><th>Round</th><th>Language</th><th>Purpose</th>"
+        _languages(reports or [])
+        + "<h1>Rating rounds</h1><table><tr><th>Round</th><th>Language</th><th>Purpose</th>"
         f"<th>Status</th><th>Rows</th><th>Raters</th></tr>{rows}</table>"
     )
     return page("Rating rounds", body)
+
+
+def _languages(reports: list[LanguageReport]) -> str:
+    """Each language's progress toward its next version, as the cycle last reported it."""
+    if not reports:
+        return ""
+    rows = ""
+    for r in reports:
+        live = r.live()
+        toward = f"{r.counted} of {r.needed}" if r.counted is not None else "not counted yet"
+        rows += (
+            f"<tr><td>{escape(r.language)}</td><td>{escape(r.stage)}</td><td>{toward}</td>"
+            f"<td>${r.spent_month_usd:.2f} of ${r.cap_usd:.2f}</td>"
+            f"<td>{escape(f'{live.number}: {live.model}') if live else 'none'}</td>"
+            f"<td>{r.at:%Y-%m-%d %H:%M}</td></tr>"
+        )
+    return (
+        "<h1>Languages</h1><table><tr><th>Language</th><th>Stage</th><th>Toward the next run</th>"
+        f"<th>Spent this month</th><th>Live version</th><th>As of (UTC)</th></tr>{rows}</table>"
+    )

@@ -195,7 +195,9 @@ def to_events(
                 ),
                 candidates=candidates,
                 signal=signal,
-                context=EventContext(blind=True, model_set=name, ui_version=UI_VERSION),
+                context=EventContext(
+                    blind=True, model_set=name, ui_version=UI_VERSION, rater_id=rater
+                ),
                 consent=Consent(training=True, publish=False),
             )
         )

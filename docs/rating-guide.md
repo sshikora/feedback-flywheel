@@ -36,5 +36,7 @@ If the one you picked has a mistake, or neither is right, write the translation 
 
 When you are near the end of a set, the next one is made for you. If you finish before it's ready, the page says so and checks again every minute. Each language has a daily limit, so a fast day can end with "Today's set is done": more comes the next day.
 
+"Your work", linked from every page, shows how many you've done and which versions of the model learned from your picks and translations. Scores never train the model, so they aren't counted there. Nobody else's numbers are shown, and neither are the hidden checks.
+
 Some rows are checks, where one translation is of a different sentence.
 

@@ -1,6 +1,6 @@
 # 0026: Keeping speakers: work that never runs out, progress they can see, and admins for each language
 
-**Status:** Accepted, 2027-01-01, with admins for each language and the defaults below for the open questions. Step 1 is built. Seth set the goal: once a native speaker agrees to help train the models, keep them. Don't block their work, let them carry on without help, and track their progress.
+**Status:** Accepted, 2027-01-01, with admins for each language and the defaults below for the open questions. Steps 1 and 2 are built. Seth set the goal: once a native speaker agrees to help train the models, keep them. Don't block their work, let them carry on without help, and track their progress.
 
 **Context.** `0025` made the rater app the speakers' whole workflow. It works for one speaker that Seth talks to directly, but three gaps would lose speakers once there are several languages.
 
@@ -132,3 +132,21 @@ Step 1 needs no email, and it does the most to keep speakers, so it goes first. 
   - "Today's set is done, thank you", when the day's budget is used up.
   - "All done" otherwise, and always in a language that has never had a pick round, so nobody is promised a set that may not come.
 - **Tested.** Tests cover a round made at 9 rows left and not at 10, two open rounds, the state from before, the daily budget, the month checked first, terms required before spending, the app asking once and not again that day, each waiting page, the shorter limit, and `flywheel picks` end to end. Every paid call and the rater app are faked.
+
+**Step 2, as built.**
+- **The cycle reports.** After each language's pass that may spend, and after each `flywheel picks`, the cycle sends the rater app a short report with the new `report` call. The app keeps the newest one for each language. A report that fails is noted in the cycle's log and never stops the pass.
+- **What's in a report:**
+  - the cycle's stage, the last count toward the trigger and how many start a run;
+  - this month's spend on the language, its cap, and what's left in the shared budget;
+  - every version that went live, numbered in the order they did, with when each was live and how many of each speaker's picks and translations it learned from;
+  - each speaker's rows that cleared curation into the newest snapshot but aren't in the live version yet.
+- **How rows are counted.** Pick events now carry the speaker's id in `context.rater_id`, as PLAN.md always said they would. A version's rows are the distinct events behind its snapshot's examples, so several DPO pairs from one pick count once. The trigger's count and the snapshot it came from are now kept in the cycle's state.
+- **What a speaker sees.**
+  - Each row's page says "12 of 44 in this set · 30 today · 312 in all", with a link to "Your work".
+  - "Your work" lists each version that learned from their picks and translations, with its dates, how many of theirs are ready for the next version, and how close the next version is ("when 200 new picks and votes are in. So far: 137").
+  - It says that scores never train, so only picks and translations count.
+  - It shows no model ids, no other speaker's numbers and no hidden-check results.
+- **What the operator sees.** `flywheel raters status` adds each speaker's answers today and in total and when they last answered. For each language it shows the stage, the count toward the next run, the month's spend, the live version, each version's rows by speaker, and what's waiting. The proxy-auth page adds a table of languages.
+- **Speakers who are away.** After each report, the daily log notes any speaker who has rows waiting and hasn't answered in 7 days, or ever.
+- **Tested.** Tests cover the activity counts, the stored report, the progress line, "Your work" with and without a report (no model ids, no one else's numbers), the operator's table, the report's rows across two versions with a repeated DPO event, what's waiting, the note about a speaker who is away, a report that fails, and `raters status`.
+

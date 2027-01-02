@@ -135,6 +135,19 @@
           ],
           "default": null,
           "title": "Ui Version"
+        },
+        "rater_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The rater app's pseudonymous id, on rater app events only. Votes have none.",
+          "title": "Rater Id"
         }
       },
       "required": [
